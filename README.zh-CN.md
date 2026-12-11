@@ -40,7 +40,7 @@
   - 按 App 定制专属特效、拖拽 `.app` 加入排除列表
   - 智能条件：遵循系统「减弱动态效果」、跳过全屏窗口、低电量模式自动暂停、最小窗口尺寸过滤
   - 多核并行着色器编译、实时窗口活动日志、Metal 显卡与显存缓存监控、全着色器一键测速，以及 JSON 配置导出/导入
-- **100% 离线纯净**：无 AI、无在线市场、无账号登录、零网络请求；窗口截图仅暂存内存并自动限额清理。
+- **本地优先与隐私纯净**：无 AI、无在线市场、无账号登录、无后台联网；窗口截图仅暂存内存并自动限额清理，仅在你手动点击「检查更新」时访问 GitHub Releases 获取新版本。
 
 ### 精选特效逐帧预览
 
@@ -56,7 +56,7 @@
 
 ### 直接下载成品安装包
 
-1. 前往 [GitHub Releases](https://github.com/lw1912190101/folio/releases/latest) 下载 **`Folio-1.0.0-macOS-*.dmg`**（或 `.zip`）。
+1. 前往 [GitHub Releases](https://github.com/lw1912190101/folio/releases/latest) 下载 **`Folio-*-macOS-universal.dmg`**（或 `.zip`）。
 2. 将 **`Folio.app`** 拖入 **`/Applications`**（应用程序）。
 3. 首次启动若遇到 macOS 未知开发者提示，执行以下命令清除隔离属性后打开：
    ```sh

@@ -128,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         add("Folio", [
             item(T("Settings…", "设置…"), #selector(openSettingsAction), ",", target: self),
+            item(T("Check for Updates…", "检查更新…"), #selector(checkForUpdatesAction), "", target: self),
             .separator(),
             item(T("Quit Folio", "退出 Folio"), #selector(NSApplication.terminate(_:)), "q"),
         ])
@@ -260,6 +261,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(folder)
 
         menu.addItem(.separator())
+        let updateTitle: String = {
+            if let release = MainActor.assumeIsolated({ UpdateChecker.shared.availableRelease }) {
+                return T("Update Available (v\(release.version))…", "发现新版本（v\(release.version)）…")
+            }
+            return T("Check for Updates…", "检查更新…")
+        }()
+        let checkUpdates = NSMenuItem(title: updateTitle, action: #selector(checkForUpdatesAction), keyEquivalent: "")
+        checkUpdates.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)
+        checkUpdates.target = self
+        menu.addItem(checkUpdates)
+
         let settings = NSMenuItem(title: T("Open Folio Studio…", "打开 Folio 工作室…"), action: #selector(openSettingsAction), keyEquivalent: ",")
         settings.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
         settings.target = self
@@ -340,6 +352,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openFolder() { NSWorkspace.shared.open(Paths.userEffects) }
     @objc private func openDiagnostics() { openSettings(tab: .diagnostics) }
     @objc private func openSettingsAction() { openSettings(tab: nil) }
+    @MainActor @objc private func checkForUpdatesAction() {
+        openSettings(tab: .diagnostics)
+        UpdateChecker.shared.checkForUpdates()
+    }
 
     func openSettings(tab: SettingsTab?) {
         if let tab { navigation.tab = tab }

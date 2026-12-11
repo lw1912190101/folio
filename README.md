@@ -40,7 +40,7 @@
   - Per-App Custom Effects & drag-and-drop Excluded Apps
   - Smart conditions: Reduce Motion, Skip Full-Screen Windows, Auto-Pause in Low Power Mode, Min Window Size
   - Multi-core parallel shader compilation, live Engine Diagnostics, Metal GPU Benchmark runner, Snapshot VRAM Cache inspector, and JSON Config Export/Import
-- **100% Offline & Private**: Zero network connections, zero accounts, zero analytics. Window snapshots stay strictly in memory and are automatically bounded and released.
+- **Local-First & Private**: Zero telemetry, zero accounts, zero background network polling. Window snapshots stay strictly in memory, and network access is used only when you manually click **Check for Updates** (GitHub Releases).
 
 ### Effect Showcase
 
@@ -56,7 +56,7 @@
 
 ### Download Pre-built App
 
-1. Download **`Folio-1.0.0-macOS-*.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/lw1912190101/folio/releases/latest).
+1. Download **`Folio-*-macOS-universal.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/lw1912190101/folio/releases/latest).
 2. Drag **`Folio.app`** into **`/Applications`**.
 3. On first launch (since the binary is not Apple-notarized), clear the quarantine attribute if macOS prompts:
    ```sh

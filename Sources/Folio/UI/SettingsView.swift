@@ -41,6 +41,7 @@ struct SettingsView: View {
     @EnvironmentObject var nav: SettingsNavigation
     @ObservedObject private var settings = Settings.shared
     @ObservedObject private var library = EffectLibrary.shared
+    @ObservedObject private var updater = UpdateChecker.shared
 
     private var needsAttention: Bool {
         !AX.isTrusted() || !SnapshotService.hasPermission
@@ -69,7 +70,9 @@ struct SettingsView: View {
                     SidebarNavButton(
                         tab: tab,
                         selected: nav.tab == tab,
-                        badge: tab == .effects ? "\(library.effects.count)" : nil,
+                        badge: tab == .effects ? "\(library.effects.count)"
+                             : (tab == .diagnostics && updater.hasUpdate ? T("New", "新版本") : nil),
+                        badgeTint: tab == .diagnostics && updater.hasUpdate ? Studio.coral : nil,
                         alertDot: tab == .diagnostics && needsAttention
                     ) {
                         withAnimation(.easeOut(duration: 0.14)) { nav.tab = tab }
@@ -133,12 +136,32 @@ struct SettingsView: View {
                     .foregroundStyle(Studio.coral)
             }
             Divider().opacity(0.5)
-            HStack(spacing: 5) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.caption2).foregroundStyle(.green)
-                Text(T("100% Offline · Local GPU", "纯本地离线 · Metal 加速"))
-                    .font(.caption2).foregroundStyle(.secondary)
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) { nav.tab = .diagnostics }
+                updater.checkForUpdates()
+            } label: {
+                HStack(spacing: 6) {
+                    if updater.isChecking {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: updater.hasUpdate ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(updater.hasUpdate ? Studio.coral : .secondary)
+                    }
+                    Text(updater.isChecking ? T("Checking updates…", "正在检查更新…")
+                         : updater.availableRelease.map { T("Update v\($0.version)", "发现新版本 v\($0.version)") }
+                         ?? T("Check for Updates", "检查更新"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(updater.hasUpdate ? Studio.coral : .secondary)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .disabled(updater.isChecking)
         }
         .padding(11)
         .background(
@@ -170,6 +193,7 @@ private struct SidebarNavButton: View {
     let tab: SettingsTab
     let selected: Bool
     let badge: String?
+    var badgeTint: Color? = nil
     let alertDot: Bool
     let action: () -> Void
     @State private var hovering = false
@@ -198,10 +222,10 @@ private struct SidebarNavButton: View {
                         .frame(width: 7, height: 7)
                 } else if let badge {
                     Text(badge)
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11, weight: badgeTint == nil ? .medium : .semibold).monospacedDigit())
+                        .foregroundStyle(badgeTint ?? .secondary)
                         .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                        .background(Capsule().fill(badgeTint?.opacity(0.16) ?? Color.primary.opacity(0.07)))
                 }
             }
             .padding(.horizontal, 9)

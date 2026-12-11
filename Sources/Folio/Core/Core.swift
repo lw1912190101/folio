@@ -171,8 +171,20 @@ enum AppVersion {
         return compare(current, version) != .orderedAscending
     }
 
+    /// Normalizes version strings such as "v1.2.3" or "1.2.3-beta.1" into "1.2.3".
+    static func normalize(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("v") || s.hasPrefix("V") { s.removeFirst() }
+        if let suffix = s.firstIndex(where: { $0 == "-" || $0 == "+" }) {
+            s = String(s[..<suffix])
+        }
+        return s
+    }
+
     static func compare(_ a: String, _ b: String) -> ComparisonResult {
-        func parts(_ s: String) -> [Int] { s.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 } }
+        func parts(_ s: String) -> [Int] {
+            normalize(s).split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        }
         let x = parts(a), y = parts(b)
         for i in 0..<max(x.count, y.count) {
             let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0

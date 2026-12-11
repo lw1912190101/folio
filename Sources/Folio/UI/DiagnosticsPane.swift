@@ -6,6 +6,7 @@ import SwiftUI
 struct DiagnosticsPane: View {
     @ObservedObject private var engine = ExitEngine.shared
     @ObservedObject private var library = EffectLibrary.shared
+    @ObservedObject private var updater = UpdateChecker.shared
 
     @State private var ax = AX.isTrusted()
     @State private var screen = SnapshotService.hasPermission
@@ -24,6 +25,7 @@ struct DiagnosticsPane: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 permissionsSection
+                updatesSection
                 telemetrySection
                 activitySection
             }
@@ -44,8 +46,8 @@ struct DiagnosticsPane: View {
         VStack(alignment: .leading, spacing: 12) {
             StudioSectionHeader(
                 T("System Permissions", "系统权限状态"),
-                subtitle: T("Folio runs 100% locally with zero network connections. Snapshots stay in memory only.",
-                            "Folio 100% 本地离线运行，零网络请求；窗口截图仅暂存内存且用完即释。"),
+                subtitle: T("Window snapshots stay strictly in memory. Network is used only when you manually check for updates.",
+                            "窗口截图仅暂存内存且用完即释；仅在你手动点击检查更新时访问 GitHub。"),
                 symbol: "lock.shield"
             )
 
@@ -89,6 +91,196 @@ struct DiagnosticsPane: View {
                     }
                 }
             }
+        }
+    }
+
+    // MARK: Software Updates
+
+    private var updatesSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            StudioSectionHeader(
+                T("Software Updates", "软件更新"),
+                subtitle: T("Manually check GitHub Releases for new versions of Folio — zero background polling.",
+                            "仅在你手动点击时检测 GitHub Releases 新版本，后台零联网。"),
+                symbol: "arrow.triangle.2.circlepath"
+            ) {
+                Button {
+                    updater.openReleasesPage(updater.availableRelease)
+                } label: {
+                    Label("GitHub Releases", systemImage: "arrow.up.right.square")
+                }
+                .controlSize(.small)
+            }
+
+            StudioCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .center, spacing: 12) {
+                        FolioEmblemView(size: 36, active: true)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("Folio v\(updater.currentVersion)")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                updateStatusBadge
+                            }
+                            updateStatusCaption
+                        }
+
+                        Spacer(minLength: 10)
+
+                        updateActionControls
+                    }
+
+                    if case .updateAvailable(let info) = updater.state {
+                        Divider().opacity(0.5)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                if let asset = info.assetName {
+                                    Label(asset + (info.formattedSize.map { " · \($0)" } ?? ""),
+                                          systemImage: "shippingbox")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                if let published = info.publishedAt {
+                                    Text("· " + DateFormatter.localizedString(from: published, dateStyle: .medium, timeStyle: .none))
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Spacer(minLength: 6)
+                                Button(T("Release Page", "查看发布页")) {
+                                    updater.openReleasesPage(info)
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                            }
+
+                            if !info.notes.isEmpty {
+                                ScrollView {
+                                    Text(info.notes)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .frame(maxHeight: 108)
+                                .padding(10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: Studio.innerRadius, style: .continuous)
+                                        .fill(Color.primary.opacity(0.04))
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusBadge: some View {
+        switch updater.state {
+        case .idle:
+            Text(T("Manual Check", "手动检测"))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+        case .checking:
+            Text(T("Checking…", "检测中…"))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.blue)
+                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                .background(Capsule().fill(Color.blue.opacity(0.15)))
+        case .upToDate:
+            Text(T("Up to Date", "已是最新"))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.green)
+                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                .background(Capsule().fill(Color.green.opacity(0.15)))
+        case .updateAvailable(let info):
+            Text(T("v\(info.version) Available", "发现 v\(info.version)"))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Studio.coral)
+                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                .background(Capsule().fill(Studio.coral.opacity(0.16)))
+        case .failed:
+            Text(T("Check Failed", "检测失败"))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                .background(Capsule().fill(Color.orange.opacity(0.16)))
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusCaption: some View {
+        switch updater.state {
+        case .idle:
+            Text(T("Click Check for Updates to query the latest release on GitHub.",
+                   "点击右侧按钮立即检测 GitHub 最新发行版。"))
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .checking:
+            Text(T("Connecting to GitHub Releases…",
+                   "正在连接 GitHub Releases 获取最新版本信息…"))
+                .font(.caption).foregroundStyle(.secondary)
+        case .upToDate(let latest, let checkedAt):
+            Text(T("Latest release is v\(latest) · Checked at \(Self.timeFormatter.string(from: checkedAt))",
+                   "当前已是最新版本（v\(latest)）· 检测于 \(Self.timeFormatter.string(from: checkedAt))"))
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .updateAvailable(let info):
+            Text(T("Folio v\(info.version) is ready to download from GitHub Releases.",
+                   "检测到新版本 Folio v\(info.version)，可一键前往下载安装包。"))
+                .font(.caption).foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .failed(let message):
+            Text(message)
+                .font(.caption).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var updateActionControls: some View {
+        switch updater.state {
+        case .checking:
+            Button {} label: {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(T("Checking…", "检测中…"))
+                }
+            }
+            .controlSize(.small)
+            .disabled(true)
+        case .updateAvailable(let info):
+            HStack(spacing: 6) {
+                Button {
+                    updater.checkForUpdates()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .help(T("Check Again", "重新检测"))
+
+                Button {
+                    updater.openDownload(info)
+                } label: {
+                    Label(T("Download", "下载更新"), systemImage: "arrow.down.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Studio.coral)
+                .controlSize(.small)
+            }
+        case .idle, .upToDate, .failed:
+            Button {
+                updater.checkForUpdates()
+            } label: {
+                Label(T("Check for Updates", "检查更新"), systemImage: "arrow.triangle.2.circlepath")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
         }
     }
 

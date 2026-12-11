@@ -8,11 +8,12 @@ import SwiftUI
 ///   Folio --bench [--max-ms 20]            GPU time per frame at Retina size
 ///   Folio --validate [--budget 8]          seamless start, clean end, and frame-time checks
 ///   Folio --snapshot-ui dir [--tab id] [--appearance dark|light] [--size WxH]
+///   Folio --check-update [--as-version X.Y.Z]
 ///   Folio --version
 /// Add `--effects-dir DIR` to read custom effects from DIR instead of Application Support.
 enum DevTools {
     static let commands = ["--check", "--render-sheet", "--bench", "--render-frames", "--render-sequence",
-                           "--validate", "--snapshot-ui", "--version"]
+                           "--validate", "--snapshot-ui", "--check-update", "--version"]
 
     static func run(_ args: [String]) -> Int32? {
         guard let cmd = args.first(where: { commands.contains($0) }) else { return nil }
@@ -23,6 +24,30 @@ enum DevTools {
         func value(_ flag: String) -> String? {
             guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
             return args[i + 1]
+        }
+        if cmd == "--check-update" {
+            let current = AppVersion.normalize(value("--as-version") ?? AppVersion.current ?? "1.0.0")
+            final class Box: @unchecked Sendable { var result: Result<UpdateChecker.ReleaseInfo, UpdateChecker.UpdateError>? }
+            let box = Box()
+            let sem = DispatchSemaphore(value: 0)
+            Task.detached {
+                box.result = await UpdateChecker.fetchLatestRelease(userAgentVersion: current)
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 20)
+            switch box.result {
+            case .success(let info):
+                let cmp = AppVersion.compare(current, info.version)
+                let status = cmp == .orderedAscending ? "update-available" : "up-to-date"
+                print("status=\(status) current=\(current) latest=\(info.version) tag=\(info.tagName) asset=\(info.assetName ?? "-") url=\(info.downloadURL?.absoluteString ?? info.pageURL.absoluteString)")
+                return 0
+            case .failure(let err):
+                print("error: \(err.localizedMessage)")
+                return 1
+            case nil:
+                print("error: timed out")
+                return 1
+            }
         }
         if let dir = value("--effects-dir") {
             Paths.effectsDirOverride = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL
