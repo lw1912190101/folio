@@ -18,7 +18,7 @@
 ---
 
 <p align="center">
-  <img src="docs/images/overview-dark.png" width="820" alt="Folio Studio Overview (Dark Mode)" />
+  <img src="docs/images/overview-dark-en.png" width="820" alt="Folio Studio Overview (Dark Mode)" />
 </p>
 
 <p align="center">
@@ -32,7 +32,7 @@
   - **29 Closing / Quit / Minimize Effects**: Piano Fall, Petal Breeze, Selvedge, Bookfall, Drypoint, Plumb, Marquetry, Venetian, Ink Wash, Aperture, Folio Curl, Prism Split, Tile Flip, Sandfall, Origami Fold, Burn, Water Ripple, Warp Drive, Old TV, Pixel Dissolve, ASCII Matrix, Glitch, Black Hole, Dust, Shatter, Sticker Peel, Confetti, Melt, Vacuum.
   - **11 Opening Effects** (zero-sample, 0 ms capture latency): Fireflies, Gilded Edge, Register, Viewfinder, Morning Dew, Horizon, Soft Bloom, Neon Scan, Arrival Ripple, Glint, Sparkle.
 - **Zero-Gap Seamless Handoff**: Pre-stages a pixel-identical, Display P3-matched Frame 0 atomically via `CATransaction` before releasing `⌘Q` / `⌘W` / traffic-light clicks, paired with an 8 ms non-blocking vanish watcher and hidden-on-close (`orderOut`) support for WeChat, Telegram, Mail, Music, and Electron apps.
-- **Studio UI**: Modern 4-tab macOS interface (`Overview`, `Effects`, `Rules`, `System`) with interactive 2×2 live Retina event cards, one-click Style Presets (*Tactile Craft*, *Sci-Fi & Neon*, *Playful & Vivid*, *Full Shuffle*), speed presets, and full Light/Dark mode polish.
+- **Studio** lets you choose an effect for each window event and preview it against an illustrated landscape. Hover over a print to preview the animation or click to play it on screen. Four illustrated presets set the effects, shuffle pool and playback speed.
 - **Built-in Metal Shader Studio**: Create, drag-and-drop import, edit, export, validate, and GPU-benchmark `.metal` shaders inside Folio — complete with a live Metal prelude cheatsheet, unsaved-change protection, and instant hot-reload (`⌘S` / `⌘R`).
 - **Power-User Controls**:
   - Global toggle shortcut (`⌃⌥⌘F`) with subtle non-activating frosted HUD feedback

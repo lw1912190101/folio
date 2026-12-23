@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.1.0}"
+VERSION="${VERSION:-1.2.0}"
 BUNDLE_ID="${BUNDLE_ID:-app.folio.mac}"
 BUILD="${BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 APP=build/Folio.app
@@ -38,6 +38,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Effects"
 cp "$BIN" "$APP/Contents/MacOS/Folio"
 cp Effects/*.metal "$APP/Contents/Resources/Effects/"
+cp -R Artwork "$APP/Contents/Resources/"
 cp docs/EFFECTS.md "$APP/Contents/Resources/EFFECTS.md"
 
 # Icon

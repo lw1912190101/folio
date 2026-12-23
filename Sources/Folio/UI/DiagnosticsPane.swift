@@ -23,14 +23,15 @@ struct DiagnosticsPane: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 24) {
+                Text(SettingsTab.diagnostics.title).font(Studio.heading).foregroundStyle(Studio.ink)
                 permissionsSection
                 updatesSection
                 telemetrySection
                 activitySection
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 22)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 18)
         }
         .task {
             while !Task.isCancelled {
@@ -46,9 +47,8 @@ struct DiagnosticsPane: View {
         VStack(alignment: .leading, spacing: 12) {
             StudioSectionHeader(
                 T("System Permissions", "系统权限状态"),
-                subtitle: T("Window snapshots stay strictly in memory. Network is used only when you manually check for updates.",
-                            "窗口截图仅暂存内存且用完即释；仅在你手动点击检查更新时访问 GitHub。"),
-                symbol: "lock.shield"
+                subtitle: T("Window snapshots are kept in memory only.",
+                            "窗口画面仅在内存中短暂保留。")
             )
 
             StudioCard {
@@ -101,8 +101,7 @@ struct DiagnosticsPane: View {
             StudioSectionHeader(
                 T("Software Updates", "软件更新"),
                 subtitle: T("Manually check GitHub Releases for new versions of Folio — zero background polling.",
-                            "仅在你手动点击时检测 GitHub Releases 新版本，后台零联网。"),
-                symbol: "arrow.triangle.2.circlepath"
+                            "只在你点击检查更新时访问 GitHub。")
             ) {
                 Button {
                     updater.openReleasesPage(updater.availableRelease)
@@ -292,8 +291,7 @@ struct DiagnosticsPane: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             StudioSectionHeader(
-                T("Engine & GPU Health", "引擎与 GPU 状态"),
-                symbol: "cpu"
+                T("Engine & GPU Health", "引擎与 GPU 状态")
             ) {
                 HStack(spacing: 8) {
                     Button {
@@ -317,19 +315,20 @@ struct DiagnosticsPane: View {
                 }
             }
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                MetricTile(symbol: "cpu.fill", tint: .purple,
-                           label: T("Metal Device", "Metal 显卡"),
-                           value: gpuName)
-                MetricTile(symbol: "sparkles", tint: .blue,
-                           label: T("Compiled Shaders", "已编译着色器"),
-                           value: "\(readyCount) / \(library.effects.count)")
-                MetricTile(symbol: "memorychip", tint: .teal,
-                           label: T("Snapshot Cache", "显存截图缓存"),
-                           value: String(format: "%d · %.1f MB", cacheCount, cacheMB))
-                MetricTile(symbol: "bolt.circle", tint: engine.interceptor.isRunning ? .green : .secondary,
-                           label: T("Event Tap", "快捷键捕获器"),
-                           value: engine.interceptor.isRunning ? T("Active", "运行中") : T("Standby", "待机"))
+            StudioCard {
+                HStack(spacing: 12) {
+                    MetricTile(label: T("Metal Device", "Metal 显卡"),
+                               value: gpuName)
+                    Divider()
+                    MetricTile(label: T("Compiled Shaders", "已编译着色器"),
+                               value: "\(readyCount) / \(library.effects.count)")
+                    Divider()
+                    MetricTile(label: T("Snapshot Cache", "显存截图缓存"),
+                               value: String(format: "%d · %.1f MB", cacheCount, cacheMB))
+                    Divider()
+                    MetricTile(label: T("Event Tap", "快捷键捕获器"),
+                               value: engine.interceptor.isRunning ? T("Active", "运行中") : T("Standby", "待机"))
+                }.fixedSize(horizontal: false, vertical: true)
             }
 
             if !benchResults.isEmpty {
@@ -374,8 +373,7 @@ struct DiagnosticsPane: View {
             StudioSectionHeader(
                 T("Live Window Activity", "实时窗口事件日志"),
                 subtitle: T("Shows what played and why any window was skipped.",
-                            "记录最近触发的窗口动效（实景/卡片）及跳过原因，便于排查。"),
-                symbol: "waveform.path.ecg"
+                            "记录最近触发的窗口动效（实景/卡片）及跳过原因，便于排查。")
             ) {
                 if !engine.recentActivity.isEmpty {
                     Button(T("Clear", "清空")) { engine.clearActivity() }
@@ -517,30 +515,18 @@ private struct PermissionCardRow: View {
 }
 
 private struct MetricTile: View {
-    let symbol: String
-    let tint: Color
     let label: String
     let value: String
 
     var body: some View {
-        HStack(spacing: 11) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(tint.opacity(0.14))
-                Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(tint)
-            }
-            .frame(width: 32, height: 32)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label).font(.caption).foregroundStyle(.secondary)
-                Text(value).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-            }
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Studio.ink)
+                .lineLimit(1).minimumScaleFactor(0.82)
+                .help(value)
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.background.secondary))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.075), lineWidth: 1))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

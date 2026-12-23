@@ -4,22 +4,26 @@ import SwiftUI
 /// Cohesive design tokens and reusable studio components for Folio's UI.
 enum Studio {
     static let pineTeal = Color(red: 0x10 / 255.0, green: 0x3B / 255.0, blue: 0x38 / 255.0)
-    static let deepSlate = Color(red: 0x20 / 255.0, green: 0x2D / 255.0, blue: 0x36 / 255.0)
-    static let deepInk = Color(red: 0x10 / 255.0, green: 0x1A / 255.0, blue: 0x20 / 255.0)
     static let coral = Color(red: 0xFF / 255.0, green: 0x62 / 255.0, blue: 0x3E / 255.0)
     static let innerVermilion = Color(red: 0xAE / 255.0, green: 0x40 / 255.0, blue: 0x2C / 255.0)
     static let warmIvory = Color(red: 0xFF / 255.0, green: 0xF1 / 255.0, blue: 0xD6 / 255.0)
-    static let antiqueGold = Color(red: 0xE8 / 255.0, green: 0xBE / 255.0, blue: 0x72 / 255.0)
+    // Ink, uncoated paper and a muted celadon wash.
+    private static func adaptive(_ light: Int, _ dark: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        })
+    }
 
-    static let heroGradient = LinearGradient(
-        stops: [
-            .init(color: pineTeal, location: 0.0),
-            .init(color: deepSlate, location: 0.65),
-            .init(color: Color(red: 0.11, green: 0.16, blue: 0.20), location: 1.0),
-        ],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
+    static let paper = adaptive(0xFAF9F4, 0x161D1D)
+    static let rail = adaptive(0xE7ECE4, 0x101717)
+    static let panel = adaptive(0xFFFEFA, 0x202827)
+    static let ink = adaptive(0x163C36, 0xEFF3E7)
+    static let accent = adaptive(0x126054, 0x77D7BA)
+    static let selection = adaptive(0x184E44, 0x245B50)
+    static let hairline = Color.primary.opacity(0.105)
+    static let heading = Font.system(size: 25, weight: .semibold, design: .serif)
 
     static let thumbBackdrop = LinearGradient(
         colors: [Color(red: 0.08, green: 0.25, blue: 0.24), Color(red: 0.13, green: 0.19, blue: 0.24)],
@@ -27,7 +31,7 @@ enum Studio {
         endPoint: .bottomTrailing
     )
 
-    static let cardRadius: CGFloat = 15
+    static let cardRadius: CGFloat = 11
     static let innerRadius: CGFloat = 10
 }
 
@@ -77,7 +81,7 @@ struct FolioEmblemView: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .shadow(color: Studio.pineTeal.opacity(0.35), radius: 5, y: 2)
+        .shadow(color: Studio.pineTeal.opacity(0.16), radius: 3, y: 2)
     }
 }
 
@@ -92,48 +96,39 @@ struct StudioCard<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: Studio.cardRadius, style: .continuous)
-                    .fill(.background.secondary)
+                    .fill(Studio.panel)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: Studio.cardRadius, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.075), lineWidth: 1)
+                    .strokeBorder(Studio.hairline, lineWidth: 0.7)
             )
     }
 }
 
-/// Crisp section title with icon and optional trailing accessory.
+/// Section heading and optional trailing controls.
 struct StudioSectionHeader<Trailing: View>: View {
     let title: String
     var subtitle: String? = nil
-    var symbol: String? = nil
     @ViewBuilder var trailing: () -> Trailing
 
-    init(_ title: String, subtitle: String? = nil, symbol: String? = nil, @ViewBuilder trailing: @escaping () -> Trailing) {
+    init(_ title: String, subtitle: String? = nil, @ViewBuilder trailing: @escaping () -> Trailing) {
         self.title = title
         self.subtitle = subtitle
-        self.symbol = symbol
         self.trailing = trailing
     }
 
-    init(_ title: String, subtitle: String? = nil, symbol: String? = nil) where Trailing == EmptyView {
+    init(_ title: String, subtitle: String? = nil) where Trailing == EmptyView {
         self.title = title
         self.subtitle = subtitle
-        self.symbol = symbol
         self.trailing = { EmptyView() }
     }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    if let symbol {
-                        Image(systemName: symbol)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(title)
-                        .font(.system(size: 14, weight: .semibold))
-                }
+                Text(title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Studio.ink)
                 if let subtitle {
                     Text(subtitle)
                         .font(.caption)
@@ -146,24 +141,19 @@ struct StudioSectionHeader<Trailing: View>: View {
     }
 }
 
-/// Refined preference toggle row with tinted icon badge, title, and concise description.
+/// Shared preference row.
 struct StudioToggleRow: View {
     let symbol: String
-    let tint: Color
     let title: String
     var detail: String? = nil
     @Binding var isOn: Bool
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(tint.opacity(0.14))
-                Image(systemName: symbol)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(tint)
-            }
-            .frame(width: 28, height: 28)
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Studio.accent)
+                .frame(width: 23)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 13, weight: .medium))
@@ -175,7 +165,7 @@ struct StudioToggleRow: View {
                 }
             }
             Spacer(minLength: 12)
-            Toggle("", isOn: $isOn)
+            Toggle(title, isOn: $isOn)
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.small)
@@ -229,5 +219,38 @@ struct AppIconView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: size, height: size)
         }
+    }
+}
+
+/// Keep keyboard increments without drawing a tick for every 10 pt or 0.1×.
+struct StudioSlider: View {
+    let label: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+
+    private func setValue(_ raw: Double) {
+        let snapped = range.lowerBound + ((raw - range.lowerBound) / step).rounded() * step
+        let next = min(range.upperBound, max(range.lowerBound, snapped))
+        if abs(next - value) > 0.0001 { value = next }
+    }
+
+    var body: some View {
+        Slider(value: Binding(get: { value }, set: setValue), in: range) { Text(label) }
+            .labelsHidden()
+            .onMoveCommand { direction in
+                switch direction {
+                case .left, .down: setValue(value - step)
+                case .right, .up: setValue(value + step)
+                default: break
+                }
+            }
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .decrement: setValue(value - step)
+                case .increment: setValue(value + step)
+                @unknown default: break
+                }
+            }
     }
 }

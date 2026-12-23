@@ -22,15 +22,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .diagnostics: "checkmark.shield"
         }
     }
-
-    var tint: Color {
-        switch self {
-        case .overview: Color(red: 0.11, green: 0.48, blue: 0.45)
-        case .effects: Studio.coral
-        case .rules: Color(red: 0.86, green: 0.55, blue: 0.16)
-        case .diagnostics: .green
-        }
-    }
 }
 
 final class SettingsNavigation: ObservableObject {
@@ -50,20 +41,21 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-            Divider()
+            Studio.hairline.frame(width: 0.6).ignoresSafeArea()
             detail
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Studio.paper.ignoresSafeArea())
+        .tint(Studio.accent)
         .id(settings.language)
     }
 
     // MARK: Sidebar
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 28) {
             brandHeader
-                .padding(.top, 26)
-                .padding(.horizontal, 14)
+                .padding(.top, 19)
+                .padding(.horizontal, 20)
 
             VStack(spacing: 4) {
                 ForEach(SettingsTab.allCases) { tab in
@@ -79,7 +71,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
 
             Spacer()
 
@@ -87,60 +79,35 @@ struct SettingsView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 14)
         }
-        .frame(width: 212)
-        .background(.background.secondary.opacity(0.6))
+        .frame(width: 188)
+        .background(Studio.rail.ignoresSafeArea())
     }
 
     private var brandHeader: some View {
-        HStack(spacing: 11) {
-            FolioEmblemView(size: 36, active: settings.isEffectivelyEnabled)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text("Folio").font(.system(size: 16, weight: .bold))
-                    Text(AppVersion.current ?? "1.0")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.primary.opacity(0.07)))
-                }
-                HStack(spacing: 5) {
-                    let active = settings.isEffectivelyEnabled && AX.isTrusted()
-                    Circle()
-                        .fill(!AX.isTrusted() ? Color.red : (active ? Color.green : Color.orange))
-                        .frame(width: 6, height: 6)
-                    Text(!AX.isTrusted() ? T("Needs permission", "缺少权限")
-                         : active ? T("Active", "运行中")
-                         : T("Paused", "已暂停"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 0)
+        HStack(spacing: 10) {
+            FolioEmblemView(size: 34, active: settings.isEffectivelyEnabled)
+            Text("Folio")
+                .font(.system(size: 29, weight: .semibold, design: .serif))
+                .tracking(-1)
+                .foregroundStyle(Studio.ink)
         }
     }
 
     private var sidebarFooter: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(T("Windows Sent Off", "已送走窗口"))
-                        .font(.caption2).foregroundStyle(.secondary)
-                    Text("\(settings.playCount)")
-                        .font(.system(size: 20, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                }
-                Spacer()
-                Image(systemName: "square.2.layers.3d.top.filled")
-                    .font(.system(size: 18))
-                    .foregroundStyle(Studio.coral)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(settings.playCount)")
+                    .font(.system(size: 26, weight: .medium, design: .serif))
+                    .foregroundStyle(Studio.ink)
+                Text(T("Windows animated", "已播放的窗口动效"))
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Divider().opacity(0.5)
+            Divider()
             Button {
                 withAnimation(.easeOut(duration: 0.14)) { nav.tab = .diagnostics }
                 updater.checkForUpdates()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     if updater.isChecking {
                         ProgressView().controlSize(.mini)
                     } else {
@@ -150,28 +117,22 @@ struct SettingsView: View {
                     }
                     Text(updater.isChecking ? T("Checking updates…", "正在检查更新…")
                          : updater.availableRelease.map { T("Update v\($0.version)", "发现新版本 v\($0.version)") }
-                         ?? T("Check for Updates", "检查更新"))
-                        .font(.caption2.weight(.medium))
+                         ?? T("Check for updates", "检查更新"))
+                        .font(.system(size: 11, weight: .medium)).lineLimit(1).minimumScaleFactor(0.86)
                         .foregroundStyle(updater.hasUpdate ? Studio.coral : .secondary)
                     Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                    if !updater.isChecking && !updater.hasUpdate {
+                        Text(AppVersion.current ?? "")
+                            .font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
+                    }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(updater.isChecking)
         }
-        .padding(11)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.primary.opacity(0.045))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-        )
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
     }
 
     // MARK: Detail
@@ -201,19 +162,11 @@ private struct SidebarNavButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(selected ? tab.tint : Color.primary.opacity(0.07))
-                    Image(systemName: tab.symbol)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(selected ? Color.white : Color.secondary)
-                }
-                .frame(width: 24, height: 24)
-
+                Image(systemName: tab.symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 20)
                 Text(tab.title)
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? .primary : .secondary)
-
                 Spacer()
 
                 if alertDot {
@@ -223,20 +176,21 @@ private struct SidebarNavButton: View {
                 } else if let badge {
                     Text(badge)
                         .font(.system(size: 11, weight: badgeTint == nil ? .medium : .semibold).monospacedDigit())
-                        .foregroundStyle(badgeTint ?? .secondary)
+                        .foregroundStyle(selected ? Color.white.opacity(0.85) : (badgeTint ?? .secondary))
                         .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(badgeTint?.opacity(0.16) ?? Color.primary.opacity(0.07)))
                 }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
+            .foregroundStyle(selected ? Color.white : Studio.ink.opacity(0.84))
+            .padding(.horizontal, 11)
+            .frame(height: 38)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(selected ? Color.primary.opacity(0.09) : (hovering ? Color.primary.opacity(0.045) : .clear))
+                    .fill(selected ? Studio.selection : (hovering ? Color.primary.opacity(0.045) : .clear))
             )
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hovering = $0 }
     }
 }

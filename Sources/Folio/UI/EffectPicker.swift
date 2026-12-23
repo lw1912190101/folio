@@ -69,7 +69,7 @@ struct EffectAssignmentRow: View {
     }
 }
 
-/// Popover grid of every effect for an event, each one playing on a loop.
+/// Popover grid of every effect for an event, with hover previews.
 struct EffectChooser: View {
     let event: WindowEvent
     var done: () -> Void
@@ -130,7 +130,7 @@ private struct EffectTile: View {
                    subtitle: effect.meta.displayDescription ?? "",
                    art: {
                        ZStack(alignment: .bottomTrailing) {
-                           EffectThumbnail(effect: effect, replay: replay)
+                           EffectThumbnail(effect: effect, replay: replay, animate: hovering)
                            if hovering {
                                Button { ExitEngine.shared.preview(effect, event: event) } label: {
                                    Image(systemName: "play.fill").font(.system(size: 11, weight: .bold))
@@ -166,17 +166,17 @@ private struct ChoiceTile<Art: View>: View {
                 .aspectRatio(16 / 10, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: selected ? 2.5 : 1))
+                    .strokeBorder(selected ? Studio.accent : Color.primary.opacity(0.1), lineWidth: selected ? 2.5 : 1))
             HStack(spacing: 4) {
                 Text(title).font(.callout.weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 0)
-                if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor) }
+                if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(Studio.accent) }
             }
             Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2, reservesSpace: true)
         }
         .padding(6)
         .background(RoundedRectangle(cornerRadius: 10).fill(
-            selected ? Color.accentColor.opacity(0.12) : (hovering || ownHover) ? Color.primary.opacity(0.06) : .clear))
+            selected ? Studio.accent.opacity(0.12) : (hovering || ownHover) ? Color.primary.opacity(0.06) : .clear))
         .contentShape(RoundedRectangle(cornerRadius: 10))
         .onTapGesture(perform: action)
         .onHover { ownHover = $0 }

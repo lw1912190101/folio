@@ -25,7 +25,7 @@ struct EffectsPane: View {
     @State private var editingEffect: Effect?
     @State private var isDropTargeted = false
 
-    private let columns = [GridItem(.adaptive(minimum: 204, maximum: 300), spacing: 15)]
+    private let columns = [GridItem(.adaptive(minimum: 178, maximum: 290), spacing: 15)]
 
     private var filteredEffects: [Effect] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -44,18 +44,16 @@ struct EffectsPane: View {
         }
     }
 
-    private var exitCount: Int { library.effects.filter { $0.meta.events != [.open] }.count }
-    private var openCount: Int { library.effects.filter { $0.meta.events.contains(.open) }.count }
-
     var body: some View {
+        let visibleEffects = filteredEffects
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                toolbar
-                if filteredEffects.isEmpty {
+                toolbar(count: visibleEffects.count)
+                if visibleEffects.isEmpty {
                     emptyState
                 } else {
                     LazyVGrid(columns: columns, spacing: 16) {
-                        ForEach(filteredEffects) { effect in
+                        ForEach(visibleEffects) { effect in
                             EffectCard(effect: effect) { target in
                                 editingEffect = target
                             }
@@ -63,8 +61,8 @@ struct EffectsPane: View {
                     }
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 20)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 18)
         }
         .overlay {
             if isDropTargeted {
@@ -92,23 +90,11 @@ struct EffectsPane: View {
         }
     }
 
-    private var toolbar: some View {
+    private func toolbar(count: Int) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField(T("Search effects…", "搜索特效…"), text: $search)
-                        .textFieldStyle(.plain)
-                    if !search.isEmpty {
-                        Button { search = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }.buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
-                .frame(minWidth: 180, maxWidth: 260)
-
+                Text(SettingsTab.effects.title).font(Studio.heading).foregroundStyle(Studio.ink)
+                Text("\(count)").font(.body.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
 
                 Button { createNewEffect() } label: {
@@ -139,19 +125,33 @@ struct EffectsPane: View {
             }
 
             HStack(spacing: 12) {
-                Picker("", selection: $filter) {
-                    ForEach(EffectFilter.allCases) { Text($0.title).tag($0) }
+                ForEach(EffectFilter.allCases) { item in
+                    Button { filter = item } label: {
+                        Text(item.title)
+                            .font(.system(size: 13, weight: item == filter ? .semibold : .regular))
+                            .foregroundStyle(item == filter ? Studio.accent : Color.secondary)
+                            .padding(.vertical, 8).padding(.horizontal, 3)
+                            .overlay(alignment: .bottom) {
+                                if item == filter { Studio.accent.frame(height: 2) }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(filter == item ? .isSelected : [])
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-
                 Spacer()
-
-                Text(T("\(filteredEffects.count) shown · \(exitCount) closing · \(openCount) opening · drop .metal to import",
-                       "显示 \(filteredEffects.count) 个 · \(exitCount) 退场 · \(openCount) 登场 · 支持拖入 .metal"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField(T("Search effects…", "搜索特效…"), text: $search)
+                        .textFieldStyle(.plain)
+                    if !search.isEmpty {
+                        Button { search = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }.buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
+                .frame(minWidth: 136, maxWidth: 206)
             }
         }
     }
@@ -253,10 +253,10 @@ struct EffectCard: View {
                     }
                     .background(Color.red.opacity(0.06))
                 } else {
-                    EffectThumbnail(effect: effect, replay: replay)
+                    EffectThumbnail(effect: effect, replay: replay, animate: hovering)
                 }
             }
-            .frame(height: 132)
+            .frame(height: 124)
             .clipped()
             .overlay(alignment: .topLeading) {
                 HStack(spacing: 5) {
@@ -265,25 +265,18 @@ struct EffectCard: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 7).padding(.vertical, 3)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.9)))
+                            .background(Studio.pineTeal, in: RoundedRectangle(cornerRadius: 5))
                     }
                     if let first = assignedEvents.first {
                         Label(first.title, systemImage: "checkmark")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 7).padding(.vertical, 3)
-                            .background(Capsule().fill(Color.green.opacity(0.85)))
+                            .background(Studio.selection, in: RoundedRectangle(cornerRadius: 5))
+                            .help(assignedEvents.map(\.title).joined(separator: " · "))
                     }
                 }
                 .padding(8)
-            }
-            .overlay(alignment: .topTrailing) {
-                Text(String(format: "%.2fs", effect.meta.duration))
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 6).padding(.vertical, 2.5)
-                    .background(Capsule().fill(.black.opacity(0.42)))
-                    .padding(8)
             }
             .overlay(alignment: .bottomTrailing) {
                 if hovering && effect.isReady {
@@ -296,7 +289,9 @@ struct EffectCard: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { ExitEngine.shared.preview(effect) }
-            .help(T("Click to play on screen", "点击在屏幕上试播"))
+            .help(T("Hover to preview, click to play on screen", "悬停预览，点击在屏幕上试播"))
+            .accessibilityLabel(effect.meta.displayName)
+            .accessibilityHint(effect.meta.events.sorted { $0.rawValue < $1.rawValue }.map(\.title).joined(separator: " · "))
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -304,18 +299,15 @@ struct EffectCard: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .lineLimit(1)
                     Spacer()
-                    ForEach(effect.meta.events.sorted { $0.rawValue < $1.rawValue }) { e in
-                        Image(systemName: e.symbol)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .help(e.title)
-                    }
+                    Text(String(format: "%.2f s", effect.meta.duration))
+                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                 }
 
                 Text(effect.meta.displayDescription ?? " ")
-                    .font(.caption)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(2, reservesSpace: true)
+                    .help(effect.meta.displayDescription ?? "")
 
                 HStack(spacing: 8) {
                     Toggle(T("Shuffle", "随机"), isOn: inShuffle)
@@ -356,11 +348,11 @@ struct EffectCard: View {
             }
             .padding(11)
         }
-        .background(RoundedRectangle(cornerRadius: Studio.cardRadius, style: .continuous).fill(.background.secondary))
+        .background(RoundedRectangle(cornerRadius: Studio.cardRadius, style: .continuous).fill(Studio.panel))
         .clipShape(RoundedRectangle(cornerRadius: Studio.cardRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Studio.cardRadius, style: .continuous)
-                .strokeBorder(hovering ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+                .strokeBorder(hovering ? Studio.accent.opacity(0.6) : Studio.hairline, lineWidth: 1)
         )
         .onHover { h in
             withAnimation(.easeOut(duration: 0.14)) { hovering = h }
@@ -427,6 +419,9 @@ struct EffectThumbnail: NSViewRepresentable {
     /// The demo window's width and the x of its center, as fractions of the view's width.
     var windowWidth: CGFloat = 0.62
     var windowCenterX: CGFloat = 0.5
+    var transparent = false
+    var animate = true
+    var speed: Double = 1
 
     private var restartKey: String { "\(effect.id)#\(effect.revision)#\(replay)" }
 
@@ -435,11 +430,13 @@ struct EffectThumbnail: NSViewRepresentable {
         v.effect = effect
         v.restartKey = restartKey
         v.place(width: windowWidth, centerX: windowCenterX)
+        v.setPresentation(transparent: transparent, animate: animate, speed: speed)
         return v
     }
 
     func updateNSView(_ v: ThumbnailView, context: Context) {
         v.place(width: windowWidth, centerX: windowCenterX)
+        v.setPresentation(transparent: transparent, animate: animate, speed: speed)
         guard v.effect !== effect || v.restartKey != restartKey else { return }
         v.effect = effect
         v.restartKey = restartKey
@@ -500,6 +497,13 @@ final class ThumbnailView: NSView {
         didSet {
             renderedStatic = false
             renderedPauseFrame = false
+            if let effect {
+                useDemoWindow(for: effect)
+                let opening = effect.meta.events == [.open]
+                backdrop.colors = opening
+                    ? [CGColor(red: 0.28, green: 0.33, blue: 0.50, alpha: 1), CGColor(red: 0.15, green: 0.17, blue: 0.30, alpha: 1)]
+                    : [CGColor(red: 0.20, green: 0.38, blue: 0.34, alpha: 1), CGColor(red: 0.06, green: 0.19, blue: 0.20, alpha: 1)]
+            }
             if Self.stillFrames { needsLayout = true }
         }
     }
@@ -515,13 +519,27 @@ final class ThumbnailView: NSView {
     private var renderedStatic = false
     private var renderedStaticRevision = -1
     private var renderedPauseFrame = false
+    private var animate = true
+    private var speed: Double = 1
+
+    private func playbackDuration(of effect: Effect) -> Double {
+        max(0.1, effect.meta.duration / max(0.1, speed))
+    }
+
+    func setPresentation(transparent: Bool, animate: Bool, speed: Double) {
+        backdrop.isHidden = transparent
+        guard animate != self.animate || speed != self.speed else { return }
+        self.speed = speed
+        self.animate = animate
+        restart()
+    }
+
     private var rendering = false
-    private static var demo: [Bool: (image: CGImage, texture: MTLTexture)] = [:]
+    private static var demo: [StylePreset: (image: CGImage, texture: MTLTexture)] = [:]
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        backdrop.colors = [CGColor(red: 0.08, green: 0.25, blue: 0.24, alpha: 1), CGColor(red: 0.13, green: 0.19, blue: 0.24, alpha: 1)]
         backdrop.startPoint = CGPoint(x: 0, y: 1)
         backdrop.endPoint = CGPoint(x: 1, y: 0)
         layer?.addSublayer(backdrop)
@@ -535,27 +553,27 @@ final class ThumbnailView: NSView {
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer?.addSublayer(metalLayer)
         if Self.stillFrames { layer?.addSublayer(stillLayer) }
-
-        useDemoWindow()
     }
 
-    private func useDemoWindow() {
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        if Self.demo[dark] == nil {
-            let accent = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
-            if let img = Images.demoWindow(size: CGSize(width: 720, height: 460), scale: 2, dark: dark, accent: accent),
-               let tex = Renderer.shared.makeTexture(from: img) {
-                Self.demo[dark] = (img, tex)
-            }
+    private func useDemoWindow(for effect: Effect) {
+        let style: StylePreset
+        switch effect.id {
+        case "glitch", "ascii", "warp-speed", "black-hole", "radar-scan", "prism-split", "oldtv":
+            style = .cyberpunk
+        case "confetti", "shatter", "burn", "dust", "melt", "sparkle", "bloom", "petal-breeze":
+            style = .vivid
+        case "selvedge", "origami-fold", "bookfall", "drypoint", "marquetry", "piano-fall", "gilded-edge", "venetian":
+            style = .tactile
+        default:
+            style = .allRandom
         }
-        texture = Self.demo[dark]?.texture
-        windowLayer.contents = Self.demo[dark]?.image
-        renderedStatic = false
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        useDemoWindow()
+        if Self.demo[style] == nil,
+           let image = StudioArtwork.window(for: style) ?? Images.demoWindow(),
+           let texture = Renderer.shared.makeTexture(from: image) {
+            Self.demo[style] = (image, texture)
+        }
+        texture = Self.demo[style]?.texture
+        windowLayer.contents = Self.demo[style]?.image
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -611,7 +629,7 @@ final class ThumbnailView: NSView {
         guard let effect, let pipeline = effect.pipeline, size.width > 0, size.height > 0,
               let off = OffscreenRenderer(width: Int(size.width), height: Int(size.height)) else { return }
         let isOpen = effect.meta.events == [.open]
-        stillLayer.contents = off.render(pipeline, uniforms: uniforms(at: effect.meta.duration * 0.45, of: effect, size: size),
+        stillLayer.contents = off.render(pipeline, uniforms: uniforms(at: playbackDuration(of: effect) * 0.45, of: effect, size: size),
                                          texture: texture)
         windowLayer.isHidden = !isOpen
     }
@@ -643,13 +661,14 @@ final class ThumbnailView: NSView {
               let window, window.occlusionState.contains(.visible),
               !visibleRect.isEmpty, !isHiddenOrHasHiddenAncestor,
               let effect, let pipeline = effect.pipeline else { return }
-        if reduceMotion && renderedStatic && renderedStaticRevision == effect.revision { return }
+        let still = reduceMotion || !animate
+        if still && renderedStatic && renderedStaticRevision == effect.revision { return }
 
         let isOpen = effect.meta.events == [.open]
-        let duration = effect.meta.duration
+        let duration = playbackDuration(of: effect)
         let t: Double
         let inPauseGap: Bool
-        if reduceMotion {
+        if still {
             t = duration * 0.45
             inPauseGap = false
         } else {
@@ -672,7 +691,8 @@ final class ThumbnailView: NSView {
         rendering = true
         let layer = metalLayer, texture = texture, uniforms = u
         let rev = effect.revision
-        let markStatic = reduceMotion
+        let key = restartKey
+        let wasAnimating = animate
         let markPause = inPauseGap
         ThumbnailClock.shared.renderQueue.async { [weak self] in
             var committed = false
@@ -688,8 +708,8 @@ final class ThumbnailView: NSView {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.rendering = false
-                if committed {
-                    if markStatic && self.effect?.revision == rev {
+                if committed && self.restartKey == key && self.animate == wasAnimating {
+                    if still && self.effect?.revision == rev {
                         self.renderedStatic = true
                         self.renderedStaticRevision = rev
                     }
@@ -701,7 +721,7 @@ final class ThumbnailView: NSView {
 
     private func uniforms(at t: Double, of effect: Effect, size: CGSize) -> ExitUniforms {
         let isOpen = effect.meta.events == [.open]
-        let duration = effect.meta.duration
+        let duration = playbackDuration(of: effect)
         let progress = min(t / duration, 1)
         let px = size.width / max(bounds.width, 1)
         let r = windowRect
