@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.0.1}"
+VERSION="${VERSION:-1.1.0}"
 UNIVERSAL="${UNIVERSAL:-1}" scripts/build-app.sh
 
 APP="build/Folio.app"

@@ -30,7 +30,7 @@ enum StylePreset: String, CaseIterable, Identifiable {
         case .tactile: T("1.1× · Selvedge, Origami, Bookfall & Gilded Edge", "1.1× · 抽纬、折纸、书页落下与描金")
         case .cyberpunk: T("1.0× · Glitch, ASCII, Warp & Neon Scan", "1.0× · 故障、字符、跃迁与霓虹扫描")
         case .vivid: T("1.0× · Shatter, Confetti, Water Ripple & Sparkle", "1.0× · 碎裂、彩纸、水波与星光")
-        case .allRandom: T("1.0× · Rotate all 37 built-in & custom effects", "1.0× · 全部 37+ 特效随机轮换")
+        case .allRandom: T("1.0× · Rotate all built-in & custom effects", "1.0× · 全部内置与自定义特效随机轮换")
         }
     }
 
@@ -56,7 +56,7 @@ enum StylePreset: String, CaseIterable, Identifiable {
         let allIDs = Set(library.effects.map(\.id))
         switch self {
         case .tactile:
-            let keep: Set<String> = ["selvedge", "origami-fold", "bookfall", "drypoint", "marquetry", "plumb", "sticker-peel", "gilded-edge", "register"]
+            let keep: Set<String> = ["selvedge", "origami-fold", "bookfall", "drypoint", "marquetry", "plumb", "piano-fall", "sticker-peel", "gilded-edge", "register"]
             settings.shuffleExcluded = allIDs.subtracting(keep)
             settings.assignments = [.close: .random, .quit: .effect("bookfall"), .open: .effect("gilded-edge"), .minimize: .effect("plumb")]
             settings.speed = 1.1
@@ -66,7 +66,7 @@ enum StylePreset: String, CaseIterable, Identifiable {
             settings.assignments = [.close: .random, .quit: .effect("black-hole"), .open: .effect("radar-scan"), .minimize: .effect("warp-speed")]
             settings.speed = 1.0
         case .vivid:
-            let keep: Set<String> = ["confetti", "shatter", "burn", "dust", "melt", "ripple-vanish", "vacuum", "sparkle", "bloom"]
+            let keep: Set<String> = ["confetti", "petal-breeze", "fireflies", "shatter", "burn", "dust", "melt", "ripple-vanish", "vacuum", "sparkle", "bloom"]
             settings.shuffleExcluded = allIDs.subtracting(keep)
             settings.assignments = [.close: .random, .quit: .effect("confetti"), .open: .effect("sparkle"), .minimize: .effect("vacuum")]
             settings.speed = 1.0
