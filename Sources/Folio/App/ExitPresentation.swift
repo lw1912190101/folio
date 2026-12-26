@@ -41,13 +41,13 @@ enum ExitStyle: Equatable {
     /// Called only when there is no visible, matching staged frame. Do not
     /// restart a full-window fade after the desktop has been exposed.
     func fallback(forced: Bool, permitted: Bool, snapshotAge: TimeInterval?,
-                  elapsed: TimeInterval) -> Reason? {
+                  elapsed: TimeInterval, ageLimit: TimeInterval = 1) -> Reason? {
         if self == .particles { return .particles }
         if forced { return .forced }
         if !permitted { return .noAccess }
         guard let age = snapshotAge else { return .unavailable }
-        guard age.isFinite, age >= 0, age < 1.0 else { return .stale }
-        guard elapsed.isFinite, elapsed < 0.045 else { return .late }
+        guard age.isFinite, age >= 0, age < (self == .surface ? min(ageLimit, 5.5) : 1) else { return .stale }
+        guard elapsed.isFinite, elapsed >= 0, elapsed < 0.045 else { return .late }
         return self == .hybrid ? .unstaged : nil
     }
 }

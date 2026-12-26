@@ -89,9 +89,9 @@ struct RulesPane: View {
                     Divider().opacity(0.5)
                     StudioToggleRow(
                         symbol: "arrow.triangle.2.circlepath",
-                        title: T("Keep the front window's picture fresh", "定期刷新当前窗口"),
-                        detail: T("Refreshes the focused window while active. Idle or video scenes can skip captures.",
-                                  "活动时刷新当前窗口快照，静止或播放视频时减少截图。"),
+                        title: T("Refresh the focused window on demand", "按需刷新当前窗口"),
+                        detail: T("Folio prepares a snapshot when the pointer nears the top-left close button or after recent activity. It stops refreshing when idle and never records pointer movements.",
+                                  "鼠标靠近左上角关闭按钮或近期有操作时，Folio 会按需准备截图。静止时不会持续截图，也不记录鼠标轨迹。"),
                         isOn: $settings.refreshFocused
                     )
                 }

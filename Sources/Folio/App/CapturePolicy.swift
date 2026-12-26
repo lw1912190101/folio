@@ -24,6 +24,7 @@ struct CapturePolicy {
     var stageOnly: Set<String> = []
     var stageOnlyShuffle: Set<WindowEvent> = []
     var captureAllowed = true
+    var predictiveRefresh = false
 
     static let exitEvents: [WindowEvent] = [.close, .quit, .minimize]
 
@@ -90,15 +91,31 @@ struct CapturePolicy {
         captureAllowed && allows(event, for: window) && imageRequested(event, window.bundleID)
     }
 
-    func needsSnapshot(_ window: WindowInfo) -> Bool {
-        Self.exitEvents.contains { event in
-            guard needsImage(event, for: window) else { return false }
-            switch Self.assignment(for: event, bundleID: window.bundleID, defaults: assignments, overrides: overrides) {
-            case .effect(let id): return !stageOnly.contains(id)
-            case .random: return !stageOnlyShuffle.contains(event)
-            case .off: return false
-            }
+    private func wantsBackgroundImage(_ event: WindowEvent, bundleID: String?) -> Bool {
+        guard imageRequested(event, bundleID) else { return false }
+        switch Self.assignment(for: event, bundleID: bundleID, defaults: assignments, overrides: overrides) {
+        case .effect(let id): return !stageOnly.contains(id)
+        case .random: return !stageOnlyShuffle.contains(event)
+        case .off: return false
         }
+    }
+
+    func needsSnapshot(_ window: WindowInfo) -> Bool {
+        captureAllowed && Self.exitEvents.contains {
+            allows($0, for: window) && wantsBackgroundImage($0, bundleID: window.bundleID)
+        }
+    }
+
+    var needsApproach: Bool {
+        guard predictiveRefresh, precise, active, captureAllowed, !reduceCaptures else { return false }
+        return wantsBackgroundImage(.close, bundleID: nil) || overrides.keys.contains {
+            !excluded.contains($0) && wantsBackgroundImage(.close, bundleID: $0)
+        }
+    }
+
+    func anticipatesClose(_ window: WindowInfo) -> Bool {
+        predictiveRefresh && precise && captureAllowed && !reduceCaptures && allows(.close, for: window) &&
+            wantsBackgroundImage(.close, bundleID: window.bundleID)
     }
 
     enum Action { case pass, watch, hold }

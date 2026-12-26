@@ -22,6 +22,7 @@ struct ActivityEntry: Identifiable {
     var hasSnapshot: Bool { source == .snapshot }
     let skipReason: String?
     var sourceDetail: String? = nil
+    var captureDetail: String? = nil
 }
 
 /// Wires window tracking, snapshots and overlays together and applies the user's rules.
@@ -51,6 +52,7 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
     // State read from the event-tap thread.
     private let stateLock = NSLock()
     private var policy = CapturePolicy()
+    private var closeInput = CloseInput()
     private var suspensions: Set<Suspension> = []  // main thread
     private enum Suspension { case sleeping, inactive, locked }
     private var buttonGeneration: UInt64 = 0
@@ -84,6 +86,7 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
         overlay.prewarm()
         tracker.delegate = self
         tracker.start()
+        interceptor.tracker = tracker
         interceptor.delegate = self
         observeSession()
         applySettings()
@@ -166,6 +169,7 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
             minimizeIntents.removeAll()
             lastCloseShortcut = nil
             lastTriggerCursor = nil
+            closeInput = CloseInput()
         }
         overlay.stopAll(releaseBuffers: true)
         snapshots.clearCache()
@@ -243,7 +247,8 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
             fullscreenBounds: settings.skipFullscreen ? NSScreen.screens.map { ScreenGeometry.toGlobal($0.frame) } : [],
             readyIDs: ready, randomEvents: randomEvents, imageIDs: images,
             imageShuffle: imageShuffle, stageOnly: hybrids, stageOnlyShuffle: hybridShuffle,
-            captureAllowed: snapshots.permitted)
+            captureAllowed: snapshots.permitted,
+            predictiveRefresh: settings.refreshFocused && !budget.pressured && !budget.adaptiveSaving)
         // Turning the last photographic assignment off invalidates queued
         // captures, releases SCWindow/texture caches and stops refresh work.
         snapshots.setCollectionEnabled(next.needsCollection)
@@ -251,6 +256,7 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
         let previous = stateLock.withLock {
             let previous = policy
             policy = next
+            if !needsTap || !next.needsExitCapture { closeInput = CloseInput() }
             if !needsTap {
                 buttonGeneration &+= 1
                 shortcutGeneration &+= 1
@@ -295,6 +301,7 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
                 if next.needsCollection { snapshots.clearCache() }
             }
         }
+        interceptor.setApproachEnabled(next.needsApproach)
         if needsTap {
             interceptor.start()
         } else {
@@ -322,19 +329,29 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
     private func periodicRefresh() {
         checkCaptureAccess()
         snapshots.pruneExpired()
-        let timing = CaptureTiming.current
+        refreshIfNeeded()
+    }
+
+    /// Periodic probes catch scroll-only interaction. A delayed, throttled
+    /// probe also catches short edits that finish between timer ticks.
+    private func refreshIfNeeded(afterInputIn original: WindowInfo? = nil) {
         guard settings.refreshFocused, snapshots.permitted, let focused = tracker.focusedWindow,
-              stateLock.withLock({ !policy.reduceCaptures && policy.needsSnapshot(focused) }),
-              tracker.isOnScreen(focused.windowID), !tracker.hasStage(focused.windowID) else { return }
-        // Only query elapsed times. No input data, content comparisons or extra taps.
-        let activeInput = [CGEventType.keyDown, .leftMouseDown, .scrollWheel, .leftMouseDragged].contains {
-            timing.isRecentInteraction(CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0))
-        }
-        guard activeInput else { return }
-        let reuse = timing.refresh - 0.5
+              original.map({ $0.windowID == focused.windowID && $0.pid == focused.pid }) ?? true,
+              stateLock.withLock({ !policy.reduceCaptures && policy.needsSnapshot(focused) &&
+                  (original == nil || (policy.anticipatesClose(focused) && closeInput.quietForProbe(at: CACurrentMediaTime()))) }),
+              tracker.isOnScreen(focused.windowID), !tracker.hasStage(focused.windowID),
+              !snapshots.isCapturing(focused.windowID) else { return }
+        let timing = CaptureTiming.current
+        let lastInput = [CGEventType.keyDown, .leftMouseDown, .scrollWheel, .leftMouseDragged].map {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
+        }.min() ?? .infinity
+        let frame = snapshots.recent(focused.windowID, frame: focused.frame, maxAge: SnapshotService.maxAge)
+        guard CloseCapture.refreshNeeded(age: frame?.age, lastInput: lastInput,
+                                         stable: frame?.isStable == true, timing: timing, afterBurst: original != nil)
+        else { return }
         Task { [session = snapshots.session] in
             _ = await snapshots.capture(focused.windowID, intent: false, expectedFrame: focused.frame,
-                                        reusingWithin: reuse, session: session)
+                                        reusingWithin: timing.reuse, session: session)
         }
     }
 
@@ -391,9 +408,10 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
     }
 
     private func recordActivity(appName: String, event: WindowEvent, effectName: String? = nil,
-                                source: ActivityEntry.Source = .effectOnly, skipReason: String? = nil, detail: String? = nil) {
+                                source: ActivityEntry.Source = .effectOnly, skipReason: String? = nil, detail: String? = nil,
+                                capture: String? = nil) {
         let entry = ActivityEntry(time: Date(), appName: appName, event: event,
-                                  effectName: effectName, source: source, skipReason: skipReason, sourceDetail: detail)
+                                  effectName: effectName, source: source, skipReason: skipReason, sourceDetail: detail, captureDetail: capture)
         recentActivity.insert(entry, at: 0)
         if recentActivity.count > 64 { recentActivity.removeLast(recentActivity.count - 64) }
     }
@@ -506,6 +524,9 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
         }
         if canUseImage { checkCaptureAccess() }
         let available = canUseImage ? bestSnapshot(for: window, event: event) : nil
+        let input = stateLock.withLock { closeInput }
+        let instant = CACurrentMediaTime()
+        let trigger = input.trigger(for: window, at: instant)
         let now = Date()
         recentlyExited = recentlyExited.filter { now.timeIntervalSince($0.value) < 5 }
         if event != .open {
@@ -525,9 +546,12 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
             }) {
                 recentlyExited[window.windowID] = now
                 settings.playCount += 1
+                let capture = event == .close ? CloseCapture.detail(trigger: trigger, snapshot: available,
+                    diagnostics: snapshots.diagnostics(for: window.windowID, frame: window.frame),
+                    fallback: nil, limit: 0.5, staged: true) : nil
                 if event == .close { log.debug("Window close: staged frame promoted") }
                 recordActivity(appName: window.appName, event: event, effectName: promoted.effectName,
-                               source: .snapshot, detail: T("Seamless handoff", "预置首帧衔接"))
+                               source: .snapshot, detail: T("Seamless handoff", "预置首帧衔接"), capture: capture)
                 return
             }
         }
@@ -542,9 +566,22 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
         guard let effect = chosen ?? selectEffect(from: pool) else { return }
         // A late stand-in has the very same silhouette flash as a late
         // snapshot. Never build an icon/title card for a disappearing window.
+        var ageLimit: TimeInterval = 1
+        if event == .close, effect.exitStyle == .surface, let available, available.age >= 1 {
+            let unchanged = input.unchanged(since: available.age, trigger: trigger, now: instant) {
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
+            }
+            ageLimit = CloseCapture.ageLimit(stable: available.isStable, compared: available.hasComparison,
+                                             unchanged: unchanged)
+        }
         let fallback: ExitStyle.Reason? = event == .open ? nil : effect.exitStyle.fallback(
             forced: settings.lightweightEffects, permitted: snapshots.permitted,
-            snapshotAge: available?.age, elapsed: observedAt.map { CACurrentMediaTime() - $0 } ?? 0)
+            snapshotAge: available?.age, elapsed: observedAt.map { CACurrentMediaTime() - $0 } ?? 0, ageLimit: ageLimit)
+        let reusedQuietFrame = fallback == nil && ageLimit > 1
+        let capture = event == .close && canUseImage && effect.exitStyle != .particles
+            ? CloseCapture.detail(trigger: trigger, snapshot: available,
+                diagnostics: snapshots.diagnostics(for: window.windowID, frame: window.frame),
+                fallback: fallback, limit: ageLimit) : nil
         let usesImage = event == .open ? effect.meta.samplesTexture : fallback == nil
         let snap: Snapshot? = usesImage ? available : nil
         var texture = snap?.texture
@@ -571,12 +608,16 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
                                 eventTime: observedAt, foregroundQuit: foregroundQuit), onPresented: { [weak self] in
             guard let self else { return }
             if event == .close {
+                if reusedQuietFrame {
+                    log.debug("Window close: reused quiet frame")
+                }
                 if fallback == .particles { log.debug("Window close: particles presented without capture") }
                 else if fallback != nil { log.debug("Window close: lightweight fallback presented") }
                 else { log.debug("Window close: surface presented") }
             }
             self.settings.playCount += 1
-            self.recordActivity(appName: appName, event: event, effectName: effectName, source: source, detail: fallback?.label)
+            self.recordActivity(appName: appName, event: event, effectName: effectName, source: source,
+                                detail: fallback?.label, capture: capture)
         }, onFailed: { [weak self] in
             // AX and the disappearance poll may report the same close. Do not
             // suppress the second report when the first frame never appeared.
@@ -662,7 +703,11 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
     func windowTracker(_ tracker: WindowTracker, focusChangedTo window: WindowInfo?) {
         focusCapture?.cancel()
         tracker.checkStagedWindows(except: window?.windowID)
-        if let window { scheduleCapture(for: window, delay: CaptureTiming.current.focusDelay) }
+        if let window {
+            let timing = CaptureTiming.current
+            let predictive = stateLock.withLock { policy.anticipatesClose(window) }
+            scheduleCapture(for: window, delay: predictive ? min(timing.focusDelay, 0.18) : timing.focusDelay)
+        }
     }
 
     func windowTracker(_ tracker: WindowTracker, geometryChanged window: WindowInfo) {
@@ -730,6 +775,35 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
     func interceptorNewInput() {
         tracker.noteActivity()
         tracker.checkStagedWindows()
+        let now = CACurrentMediaTime()
+        let check = stateLock.withLock {
+            closeInput.noteInput(at: now)
+            return policy.predictiveRefresh && policy.captureAllowed && !policy.reduceCaptures &&
+                closeInput.reserveProbe(at: now, interval: 2)
+        }
+        guard check, let focused = tracker.focusedWindow,
+              stateLock.withLock({ policy.anticipatesClose(focused) }) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self] in
+            self?.refreshIfNeeded(afterInputIn: focused)
+        }
+    }
+
+    func interceptorApproachedClose(_ window: WindowInfo) {
+        guard window.pid != getpid(),
+              stateLock.withLock({ policy.anticipatesClose(window) }) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let w = self.tracker.focusedWindow, w.windowID == window.windowID, w.pid == window.pid,
+                  self.tracker.isOnScreen(w.windowID), !self.tracker.hasStage(w.windowID),
+                  Snapshot.sameFrame(w.frame, window.frame), !self.snapshots.isCapturing(w.windowID),
+                  self.stateLock.withLock({ self.policy.anticipatesClose(w) }) else { return }
+            self.stateLock.withLock {
+                self.closeInput.mark(.approach, for: w, at: CACurrentMediaTime())
+            }
+            Task { [snapshots = self.snapshots, session = self.snapshots.session] in
+                _ = await snapshots.capture(w.windowID, intent: false, expectedFrame: w.frame,
+                                            reusingWithin: 0.45, session: session)
+            }
+        }
     }
 
     /// A late AX notification can follow the entire native minimize animation.
@@ -754,6 +828,7 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
             // when quit effects are off and this shortcut passes straight through.
             if intent == .quitApp { quitIntent = (focused.pid, focused.windowID, Date()) }
             else if quitIntent?.pid == focused.pid { quitIntent = nil }
+            if intent == .closeWindow { closeInput.mark(.shortcut, for: focused, at: CACurrentMediaTime()) }
             return policy.action(intent, for: focused, explicitWindow: explicitWindow)
         }
         switch action {
@@ -834,14 +909,14 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
         tracker.watchWindowsVanish(windowIDs: ids, event: intent.event, timeout: intent == .quitApp ? 0.65 : 0.35)
     }
 
-    func interceptorMouseDown(at point: CGPoint) {
+    func interceptorMouseDown(at point: CGPoint, windowID: CGWindowID?) {
         let (generation, rules) = stateLock.withLock {
             buttonGeneration &+= 1
             button = nil
             buttonCheck = nil
             return (buttonGeneration, policy)
         }
-        let candidates = tracker.buttonCandidates(at: point).filter {
+        let candidates = tracker.buttonCandidates(at: point, windowID: windowID).filter {
             $0.pid != getpid() && (rules.allows(.close, for: $0) || rules.allows(.minimize, for: $0))
         }
         guard !candidates.isEmpty else { return }
@@ -850,22 +925,47 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
             buttonCheck = (point, Date(), Array(candidates.filter { rules.allows(.close, for: $0) }.prefix(4)))
         }
 
+        // Start in parallel with AX. Custom controls and very short clicks
+        // can still use this frame even if AX never confirms a close button.
+        if let hit = candidates.first, rules.anticipatesClose(hit),
+           CloseCapture.closeCorner(point, window: hit), windowID.map({ $0 == hit.windowID }) ?? true,
+           tracker.focusedWindow?.windowID == hit.windowID, tracker.isOnScreen(hit.windowID),
+           !tracker.hasStage(hit.windowID) {
+            stateLock.withLock { closeInput.mark(.corner, for: hit, at: CACurrentMediaTime()) }
+            Task.detached(priority: .userInitiated) { [snapshots, session = snapshots.session] in
+                _ = await snapshots.capture(hit.windowID, intent: false, expectedFrame: hit.frame,
+                                            reusingWithin: CaptureTiming.current.reuse, session: session)
+            }
+        }
+
         // Never withhold a mouse-up on the strength of a rectangle alone. If
         // AX is slow, let the click through and use the cached snapshot.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self, let el = AX.element(at: point), let role = AX.string(el, kAXSubroleAttribute) else { return }
+            guard let self, let el = AX.element(at: point) else { return }
+            AXUIElementSetMessagingTimeout(el, 0.05)
+            guard let win = AX.element(el, kAXWindowAttribute), let id = AX.windowID(win),
+                  let info = self.tracker.info(for: id), info.pid != getpid(),
+                  self.stateLock.withLock({ self.buttonGeneration == generation }) else { return }
             let intent: Intent
-            switch role {
+            switch AX.string(el, kAXSubroleAttribute) {
             case kAXCloseButtonSubrole: intent = .closeWindow
             case kAXMinimizeButtonSubrole: intent = .minimize
-            default: return
+            default:
+                // A custom title bar may expose an image or an ordinary button.
+                // Require identity with the owner's AXCloseButton, never text,
+                // location, or an inferred role alone.
+                AXUIElementSetMessagingTimeout(win, 0.05)
+                guard CloseCapture.closeCorner(point, window: info),
+                      let control = AX.element(win, kAXCloseButtonAttribute),
+                      CFEqual(control, el) || AX.element(el, kAXParentAttribute).map({ CFEqual(control, $0) }) == true
+                else { return }
+                intent = .closeWindow
             }
-            guard let win = AX.element(el, kAXWindowAttribute), let id = AX.windowID(win),
-                  let info = self.tracker.info(for: id), info.pid != getpid() else { return }
             self.stateLock.withLock {
                 guard self.buttonGeneration == generation, self.policy.precise,
                       self.policy.allows(intent.event, for: info) else { return }
                 if self.quitIntent?.pid == info.pid { self.quitIntent = nil }
+                if intent == .closeWindow { self.closeInput.mark(.button, for: info, at: CACurrentMediaTime()) }
                 var capture: Task<Snapshot?, Never>?
                 if self.policy.needsImage(intent.event, for: info) {
                     capture = Task.detached(priority: .userInitiated) { [snapshots = self.snapshots, session = self.snapshots.session] in
@@ -941,6 +1041,7 @@ final class ExitEngine: NSObject, ObservableObject, WindowTrackerDelegate, Event
         guard running, event == .close, window.windowNumber > 0,
               let info = tracker.info(for: CGWindowID(window.windowNumber)),
               stateLock.withLock({ policy.precise && policy.needsImage(event, for: info) }) else { proceed(); return }
+        stateLock.withLock { closeInput.mark(.own, for: info, at: CACurrentMediaTime()) }
         var completed = false
         let timing = CaptureTiming.current
         let timeout = timing.inputTimeout(.close)

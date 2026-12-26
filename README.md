@@ -63,7 +63,7 @@
 
 ### Locally signed release
 
-The local 1.7.1 release supports Apple silicon and Intel on macOS 14 and later. It has not been published on GitHub. Use packages built on the original signing Mac.
+The local 1.7.2 release supports Apple silicon and Intel on macOS 14 and later. It has not been published on GitHub. Use packages built on the original signing Mac.
 
 1. Verify the package source and SHA-256 checksum. Open the DMG or extract the ZIP. Quit any previous version, then drag Folio into Applications.
 2. This self-signed build has no Apple notarization. If macOS cannot verify the developer, confirm the source and checksum before following [Apple’s instructions](https://support.apple.com/guide/mac-help/mh40617/mac) for Open Anyway.
@@ -87,7 +87,10 @@ Enable individual scenes in Rules. Gaming and sharing can pause effects. Battery
 
 Normal launches compile assigned and shuffle effects on demand. Updates verify all bundled effects. Closing Studio releases idle resources. Balanced evaluates at least eight frames and recent similar workloads, prioritizing foreground effects in bursts. Diagnostics include first-frame presentation and observed handoff latency plus a 60-second history.
 
-### Exits and previews in 1.7.1
+### Exits and previews in 1.7.2
+
+- Enable both precise capture and on-demand refresh in Rules & Scenes to prepare eligible surface effects near the close controls or after a burst of edits. Hints stop for particle-only configurations, pressure and pauses. Pointer paths are never stored.
+- Unstaged surface closes can reuse quiet frames up to 4 seconds old, or 5.5 seconds with matching sparse samples at least 250 ms apart. Detected edits, scrolling and changed samples keep the 1-second limit. Geometry mismatches and delays of 45 ms or more still trigger fallback. Sparse samples can miss local changes. Close History distinguishes played and skipped effects and shows available capture timing, frame age and reasons.
 
 - Built-in Confetti and Petal Breeze render at the former window position without holding input for a screenshot. Burn, Dust and Water Ripple use a window image only for a staged handoff, otherwise they draw their own sparks, dust or ripples.
 - Folds and other surface transformations can use a timely, valid frame. Missing, stale or late frames fall back to particles. Turn on Lightweight Exits in the menu bar or Settings → Preferences to skip all close, quit and minimize captures. Opening effects and explicit self-checks are separate.

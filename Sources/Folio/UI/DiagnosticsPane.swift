@@ -293,8 +293,8 @@ struct DiagnosticsPane: View {
         VStack(alignment: .leading, spacing: 12) {
             StudioSectionHeader(
                 T("Live Window Activity", "实时窗口事件日志"),
-                subtitle: T("Shows what played and why any window was skipped.",
-                            "查看真实窗口的播放方式、轻量退场和跳过原因。")
+                subtitle: T("See the playback result, capture details and reasons for skipped events.",
+                            "查看每个窗口的实际播放方式、截图明细和跳过原因。")
             ) {
                 if !engine.recentActivity.isEmpty {
                     Button(T("Clear", "清空")) { engine.clearActivity() }
@@ -312,30 +312,10 @@ struct DiagnosticsPane: View {
                     }
                     .padding(6)
                 } else {
-                    VStack(spacing: 7) {
+                    LazyVStack(spacing: 0) {
                         ForEach(engine.recentActivity) { item in
-                            HStack(spacing: 8) {
-                                Image(systemName: item.skipReason == nil ? "checkmark.circle.fill" : "minus.circle.fill")
-                                    .foregroundStyle(item.skipReason == nil ? .green : .secondary)
-                                    .font(.caption)
-                                Text(Self.timeFormatter.string(from: item.time))
-                                    .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
-                                Text(item.appName).font(.callout.weight(.medium)).lineLimit(1)
-                                Text(item.event.title).font(.caption).foregroundStyle(.secondary)
-                                Spacer()
-                                if let reason = item.skipReason {
-                                    Text(reason).font(.caption).foregroundStyle(.orange)
-                                } else if let effect = item.effectName {
-                                    Text(effect).font(.caption.weight(.medium))
-                                    Text(item.source.label)
-                                        .help(item.sourceDetail ?? item.source.label)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                        .background(Capsule().fill(item.source.tint.opacity(0.16)))
-                                }
-                            }
-                            .padding(.horizontal, 4)
-                            if item.id != engine.recentActivity.last?.id { Divider().opacity(0.4) }
+                            if item.id != engine.recentActivity.first?.id { Studio.hairline.frame(height: 1) }
+                            StudioActivityRow(entry: item, showEvent: true)
                         }
                     }
                 }
@@ -422,26 +402,6 @@ struct DiagnosticsPane: View {
             benchResults = results
             benchRunning = false
             refreshID &+= 1
-        }
-    }
-}
-
-private extension ActivityEntry.Source {
-    var label: String {
-        switch self {
-        case .snapshot: T("Snapshot", "实景")
-        case .effectOnly: T("Effect only", "纯特效")
-        case .placeholder: T("Stand-in", "占位卡片")
-        case .lightweight: T("Lightweight", "轻量")
-        }
-    }
-
-    var tint: Color {
-        switch self {
-        case .snapshot: .green
-        case .effectOnly: Studio.accent
-        case .placeholder: .orange
-        case .lightweight: Studio.accent
         }
     }
 }

@@ -164,24 +164,72 @@ final class WindowTracker {
         }
     }
 
+    /// Movement only probes the last visible stack. No AX reads, CG scans,
+    /// focus changes, activity wakeups or disappearance checks on this path.
+    func closeApproachCandidate(at point: CGPoint, windowID: CGWindowID?) -> WindowInfo? {
+        lock.withLock {
+            guard pollingActive, cadence.lastScan >= resumed.start, let focused = _focused,
+                  focused.pid != getpid(), windowID == nil || windowID == focused.windowID,
+                  Self.nearButtons(point, frame: focused.frame),
+                  let info = Self.closeApproachCandidate(at: point, windowID: windowID,
+                      stack: _stack, windows: _windows, minimized: _minimizedIDs),
+                  info.windowID == focused.windowID, info.pid == focused.pid,
+                  stages[info.windowID] == nil else { return nil }
+            let now = Date()
+            guard now.timeIntervalSince(_lastSpaceChange) >= 0.6,
+                  now.timeIntervalSince(_recentHiddenPIDs[info.pid] ?? .distantPast) >= 0.8 else { return nil }
+            return info
+        }
+    }
+
+    static func closeApproachCandidate(at point: CGPoint, windowID: CGWindowID?,
+                                       stack: [StackEntry], windows: [CGWindowID: WindowInfo],
+                                       minimized: Set<CGWindowID>) -> WindowInfo? {
+        guard let hit = stack.first(where: { $0.frame.contains(point) }),
+              windowID == nil || windowID == hit.id,
+              point.x - hit.frame.minX < 104, point.y - hit.frame.minY < 60,
+              !minimized.contains(hit.id), let info = windows[hit.id], info.pid == hit.pid,
+              Snapshot.sameFrame(info.frame, hit.frame) else { return nil }
+        return info
+    }
+
     /// These rectangles are only a prefilter. The tap never waits for a scan.
     /// The asynchronous AX hit test must confirm the actual button and owner.
-    func buttonCandidates(at point: CGPoint) -> [WindowInfo] {
+    func buttonCandidates(at point: CGPoint, windowID: CGWindowID? = nil) -> [WindowInfo] {
         let (hits, stale): ([WindowInfo], Bool) = lock.withLock {
             guard pollingActive else { return ([], false) }
             let stale = cadence.lastScan < resumed.start || CACurrentMediaTime() - cadence.lastScan > 0.25
             return (Self.buttonCandidates(at: point, stack: _stack, windows: _windows,
-                                          minimized: _minimizedIDs, stale: stale), stale)
+                                          minimized: _minimizedIDs, stale: stale, windowID: windowID), stale)
         }
         if stale && !hits.isEmpty { refreshOnScreenAsync() }
         return hits
     }
 
     static func buttonCandidates(at point: CGPoint, stack: [StackEntry], windows: [CGWindowID: WindowInfo],
-                                 minimized: Set<CGWindowID>, stale: Bool) -> [WindowInfo] {
+                                 minimized: Set<CGWindowID>, stale: Bool, windowID: CGWindowID? = nil) -> [WindowInfo] {
+        // An annotated click can identify a newly raised window before the
+        // next stack scan. Reject recycled IDs and minimized targets.
+        if let id = windowID, let info = windows[id] {
+            guard !minimized.contains(id), nearButtons(point, frame: info.frame) else { return [] }
+            if let entry = stack.first(where: { $0.id == id }), entry.pid != info.pid { return [] }
+            return [info]
+        }
         if stale {
             // A window behind the old topmost rectangle can now be in front.
-            return windows.values.filter { !minimized.contains($0.windowID) && nearButtons(point, frame: $0.frame) }
+            // Keep visible candidates in z-order ahead of windows absent from
+            // the last scan; the caller only verifies a bounded prefix.
+            var matches = windows.filter { id, info in
+                !minimized.contains(id) && nearButtons(point, frame: info.frame)
+            }
+            guard !matches.isEmpty else { return [] }
+            var hits: [WindowInfo] = []
+            for entry in stack {
+                if let info = matches.removeValue(forKey: entry.id), info.pid == entry.pid { hits.append(info) }
+                if matches.isEmpty { return hits }
+            }
+            hits.append(contentsOf: matches.values.sorted { $0.windowID > $1.windowID })
+            return hits
         }
         guard let hit = stack.first(where: { $0.frame.contains(point) }),
               nearButtons(point, frame: hit.frame), !minimized.contains(hit.id),
@@ -190,7 +238,9 @@ final class WindowTracker {
     }
 
     static func nearButtons(_ point: CGPoint, frame: CGRect) -> Bool {
-        frame.contains(point) && point.y - frame.minY < 46 && point.x - frame.minX < 92
+        // Custom title bars can inset the controls below a tab strip. A
+        // click gets a wider search area than a speculative approach.
+        frame.contains(point) && point.y - frame.minY < 72 && point.x - frame.minX < 144
     }
 
     /// Wake immediately on the first event after idle. Never inspect input content.

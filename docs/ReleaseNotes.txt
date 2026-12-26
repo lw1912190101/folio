@@ -1,4 +1,4 @@
-Folio 1.7.1
-工作室主导航精简为「窗口动效」「特效库」「关窗记录」。实际关窗动效、免截图策略和现有设置保持不变。
+Folio 1.7.2
+提升「贴纸撕下」等实景关窗动效的命中率。安静窗口可沿用 4 秒内的截图，连续采样一致时上限为 5.5 秒。检测到编辑、滚动或内容变化时保留 1 秒限制。开启「捕捉最后一帧」与「按需刷新当前窗口」后，靠近关闭按钮时可提前准备画面。关窗记录新增识别方式、耗时、画面年龄与降级原因。
 
-Studio now has three main tabs, Window Motion, Effects and Close History. Window animations, capture behavior and saved settings are unchanged.
+Surface exits can reuse quiet frames for up to 4 seconds, or 5.5 seconds with matching samples. Recent edits, scrolling or changed samples keep the 1-second limit. With precise capture and on-demand refresh enabled, approaching the close controls can prepare a frame. Close History now explains capture timing, age and fallback decisions.

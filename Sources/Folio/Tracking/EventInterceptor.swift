@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 /// What the user is about to do.
 enum Intent {
@@ -36,7 +37,9 @@ protocol EventInterceptorDelegate: AnyObject {
     /// Tap thread: start the snapshot (asynchronously) and call `done` from any thread.
     func interceptorPrepare(_ intent: Intent, done: @escaping () -> Void)
     /// Tap thread: a left click happened (never held). Used to detect traffic-light buttons.
-    func interceptorMouseDown(at point: CGPoint)
+    func interceptorMouseDown(at point: CGPoint, windowID: CGWindowID?)
+    /// Tap thread: optional cache prefetch only, never evidence of a click or a close.
+    func interceptorApproachedClose(_ window: WindowInfo)
     /// Tap thread: should this leftMouseUp be held briefly so capture + Frame-0 pre-stage completes before release?
     func interceptorShouldHoldMouseUp(at point: CGPoint) -> Bool
     /// Tap thread: finish any pending button capture + pre-stage Frame 0, then call `done`.
@@ -47,16 +50,28 @@ protocol EventInterceptorDelegate: AnyObject {
     func interceptorMouseUpReleased()
 }
 
+extension EventInterceptorDelegate {
+    func interceptorApproachedClose(_ window: WindowInfo) {}
+}
+
 /// A session event tap that briefly holds eligible ⌘W / ⌘Q (and the mouse-up on a close button)
 /// so the window can be photographed in its true final state before it disappears.
 /// ⌘M is observed without holding it, so macOS can start minimizing immediately.
 final class EventInterceptor {
     weak var delegate: EventInterceptorDelegate?
+    weak var tracker: WindowTracker?
 
     private let thread = RunLoopThread(name: "folio.tap")
     private var threadStarted = false
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
+    private struct Tap {
+        let port: CFMachPort
+        let source: CFRunLoopSource
+        let motion: Bool
+    }
+    private var tap: Tap?
+    private var wantsMotion = false
+    private var approach = CloseApproach() // tap thread only
+    private var changeMaskAfterRelease = false // tap thread only
     private static let tag: Int64 = 0x4558_4954  // marks events we re-post
 
     private let lock = NSLock()
@@ -68,48 +83,104 @@ final class EventInterceptor {
     }
 
     var isRunning: Bool {
-        lock.withLock { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
+        lock.withLock { tap.map { CGEvent.tapIsEnabled(tap: $0.port) } ?? false }
+    }
+
+    static func eventMask(motion: Bool) -> CGEventMask {
+        var types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp,
+                                   .rightMouseDown, .otherMouseDown]
+        if motion { types.append(.mouseMoved) }
+        return types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
+    }
+
+    private func makeTap(motion: Bool) -> Tap? {
+        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                           eventsOfInterest: Self.eventMask(motion: motion), callback: tapCallback,
+                                           userInfo: Unmanaged.passUnretained(self).toOpaque()),
+              let source = CFMachPortCreateRunLoopSource(nil, port, 0) else { return nil }
+        return Tap(port: port, source: source, motion: motion)
+    }
+
+    /// Main thread. A disabled hint must not wake the tap for pointer motion.
+    /// Changing the setting never starts a stopped interceptor.
+    func setApproachEnabled(_ enabled: Bool) {
+        let update = lock.withLock {
+            wantsMotion = enabled
+            return tap.map { $0.motion != enabled } ?? false
+        }
+        if update { thread.async { [weak self] in self?.updateMask() } }
+    }
+
+    /// Quartz masks are immutable. Swap the source on the same run loop, after
+    /// any held event has been posted. No independent motion listener or timer.
+    private func updateMask() {
+        changeMaskAfterRelease = input.active
+        guard !changeMaskAfterRelease else { return }
+        lock.withLock {
+            guard let old = tap, old.motion != wantsMotion else { return }
+            guard let next = makeTap(motion: wantsMotion) else {
+                // Keep normal shortcuts and clicks functional if Quartz refuses a replacement.
+                log.error("event tap mask update failed")
+                return
+            }
+            CGEvent.tapEnable(tap: old.port, enable: false)
+            CFRunLoopRemoveSource(thread.runLoop, old.source, .commonModes)
+            CFMachPortInvalidate(old.port)
+            tap = next
+            approach = CloseApproach()
+            CFRunLoopAddSource(thread.runLoop, next.source, .commonModes)
+            CGEvent.tapEnable(tap: next.port, enable: true)
+        }
+    }
+
+    private func inputReleased() {
+        if changeMaskAfterRelease { thread.async { [weak self] in self?.updateMask() } }
     }
 
     @discardableResult
     func start() -> Bool {
         if lock.withLock({ tap != nil }) { return true }
         if !threadStarted { thread.startAndWait(); threadStarted = true }
-        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp,
-                                    .rightMouseDown, .otherMouseDown]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
-        guard let createdTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                                 eventsOfInterest: mask, callback: tapCallback,
-                                                 userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+        let motion = lock.withLock { wantsMotion }
+        guard let created = makeTap(motion: motion) ?? (motion ? makeTap(motion: false) : nil) else {
             log.error("event tap creation failed (Accessibility not granted?)")
             return false
         }
-        let src = CFMachPortCreateRunLoopSource(nil, createdTap, 0)
-        lock.withLock {
-            self.tap = createdTap
-            self.source = src
-        }
-        thread.async { [thread] in
-            CFRunLoopAddSource(thread.runLoop, src, .commonModes)
-            CGEvent.tapEnable(tap: createdTap, enable: true)
+        lock.withLock { tap = created }
+        thread.async { [weak self] in
+            guard let self else { return }
+            self.lock.withLock {
+                guard self.tap?.port === created.port else { return }
+                self.approach = CloseApproach()
+                CFRunLoopAddSource(self.thread.runLoop, created.source, .commonModes)
+                CGEvent.tapEnable(tap: created.port, enable: true)
+            }
         }
         return true
     }
 
     func stop() {
-        let pair: (CFMachPort, CFRunLoopSource)? = lock.withLock {
-            guard let t = tap, let s = source else { return nil }
-            tap = nil
-            source = nil
-            return (t, s)
+        let old = lock.withLock {
+            defer { tap = nil }
+            return tap
         }
-        guard let (t, src) = pair else { return }
-        CGEvent.tapEnable(tap: t, enable: false)
+        guard let old else { return }
+        CGEvent.tapEnable(tap: old.port, enable: false)
         thread.async { [weak self, thread] in
-            CFRunLoopRemoveSource(thread.runLoop, src, .commonModes)
+            CFRunLoopRemoveSource(thread.runLoop, old.source, .commonModes)
+            self?.changeMaskAfterRelease = false
+            self?.approach = CloseApproach()
             self?.input.flush()
         }
-        CFMachPortInvalidate(t)
+        CFMachPortInvalidate(old.port)
+    }
+
+    /// WindowServer may not have annotated the event at the session tap yet.
+    /// The number is only a candidate hint; it does not authorize a hold.
+    static func pointerWindow(_ event: CGEvent) -> CGWindowID? {
+        let raw = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
+        guard let id = CGWindowID(exactly: raw), id > 0, id != .max else { return nil }
+        return id
     }
 
     /// Maps the key event to a lowercase ASCII letter (supporting Dvorak/Colemak/AZERTY),
@@ -134,8 +205,18 @@ final class EventInterceptor {
         let pass = Unmanaged.passUnretained(event)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             input.flush()
-            let currentTap = lock.withLock { tap }
+            let currentTap = lock.withLock { tap?.port }
             if let currentTap { CGEvent.tapEnable(tap: currentTap, enable: true) }
+            return pass
+        }
+        // Motion is never input to InputHold. In particular it cannot flush,
+        // delay, consume or re-post a key or mouse-up already awaiting capture.
+        if type == .mouseMoved {
+            let now = CACurrentMediaTime()
+            guard !input.active, approach.shouldSample(at: now), lock.withLock({ wantsMotion }),
+                  let tracker else { return pass }
+            let window = tracker.closeApproachCandidate(at: event.location, windowID: Self.pointerWindow(event))
+            if approach.entered(window, at: now), let window { delegate?.interceptorApproachedClose(window) }
             return pass
         }
         if event.getIntegerValueField(.eventSourceUserData) == Self.tag { return pass }
@@ -167,19 +248,21 @@ final class EventInterceptor {
             let heldOK = input.begin(event, timeout: timeout, onRelease: { [weak self, weak delegate] ms in
                 self?.recordHold(ms)
                 delegate?.interceptorDidRelease(intent)
+                self?.inputReleased()
             }) { done in
                 delegate.interceptorPrepare(intent, done: done)
             }
             return heldOK ? nil : pass
 
         case .leftMouseDown:
-            delegate.interceptorMouseDown(at: event.location)
+            delegate.interceptorMouseDown(at: event.location, windowID: Self.pointerWindow(event))
             return pass
 
         case .leftMouseUp:
             if delegate.interceptorShouldHoldMouseUp(at: event.location) {
-                let heldOK = input.begin(event, timeout: CaptureTiming.current.inputTimeout(.mouseUp), onRelease: { [weak delegate] _ in
+                let heldOK = input.begin(event, timeout: CaptureTiming.current.inputTimeout(.mouseUp), onRelease: { [weak self, weak delegate] _ in
                     delegate?.interceptorMouseUpReleased()
+                    self?.inputReleased()
                 }) { done in
                     delegate.interceptorPrepareMouseUp(done: done)
                 }
