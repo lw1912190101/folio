@@ -11,6 +11,7 @@ let package = Package(
             swiftSettings: [.unsafeFlags(["-Onone"], .when(configuration: .debug))],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
                 .linkedFramework("ScreenCaptureKit"),
@@ -18,6 +19,7 @@ let package = Package(
                 .linkedFramework("Security"),
             ]
         ),
+        .testTarget(name: "FolioTests", dependencies: ["Folio"]),
     ],
     swiftLanguageModes: [.v5]
 )

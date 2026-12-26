@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Subtle, non-activating frosted-glass HUD toast shown briefly when toggling Exit via hotkey or quick pause.
+/// Subtle, non-activating frosted-glass HUD toast shown briefly when toggling Folio via hotkey or quick pause.
 final class StatusHUD {
     static let shared = StatusHUD()
 

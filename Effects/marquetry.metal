@@ -6,6 +6,7 @@
 // @duration 0.68
 // @padding 64
 // @events close, quit, minimize
+// @param distance 1 0.3..1.7 0.05 Separation|分离距离
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -20,7 +21,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float gradLen = length(gradZ);
     float2 nHat = gradZ / max(gradLen, 1e-6);
 
-    float disp = 36.0 * s * E;
+    float disp = 36.0 * s * E * u.params.x;
     const float c1 = 1.0 / 3.0;
     const float c2 = 2.0 / 3.0;
 

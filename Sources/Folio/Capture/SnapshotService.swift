@@ -29,6 +29,20 @@ final class Snapshot {
     }
 
     var age: TimeInterval { Date().timeIntervalSince(time) }
+
+    /// Never stretch or relocate a stale window. Allow AX/WindowServer rounding only.
+    static func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
+        a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0
+            && abs(a.minX - b.minX) <= 2 && abs(a.minY - b.minY) <= 2
+            && abs(a.width - b.width) <= 2 && abs(a.height - b.height) <= 2
+    }
+
+    func matches(_ expected: CGRect, maxAge: TimeInterval) -> Bool {
+        let elapsed = age
+        return elapsed >= 0 && elapsed < maxAge && Self.sameFrame(frame, expected)
+    }
+
+    func matchesQuitFrame(_ expected: CGRect) -> Bool { matches(expected, maxAge: 2) }
 }
 
 /// Captures single windows with ScreenCaptureKit and keeps a small bounded in-memory cache.
@@ -39,32 +53,35 @@ final class SnapshotService {
     @discardableResult
     static func requestPermission() -> Bool { CGRequestScreenCaptureAccess() }
 
-    private final class InFlightEntry {
+    typealias ImageSource = (CGWindowID, CGRect?) async -> (image: CGImage, frame: CGRect)?
+    private let imageSource: ImageSource?
+    private var permissionGranted: Bool
+
+    private let resources: ResourceBudget?
+    init(permitted: Bool = SnapshotService.hasPermission, resources: ResourceBudget? = nil,
+         imageSource: ImageSource? = nil) {
+        permissionGranted = permitted
+        self.imageSource = imageSource
+        // Synthetic image sources use an isolated budget unless explicitly supplied.
+        self.resources = resources ?? (imageSource == nil ? .shared : nil)
+    }
+
+    private struct InFlightEntry {
         let token: UUID
-        let globalGen: UInt64
-        let windowGen: UInt64
         var isIntent: Bool
         let expectedFrame: CGRect?
+        let started: Date
         let task: Task<Snapshot?, Never>
-
-        init(token: UUID, globalGen: UInt64, windowGen: UInt64, isIntent: Bool,
-             expectedFrame: CGRect?, task: Task<Snapshot?, Never>) {
-            self.token = token
-            self.globalGen = globalGen
-            self.windowGen = windowGen
-            self.isIntent = isIntent
-            self.expectedFrame = expectedFrame
-            self.task = task
-        }
     }
 
     private let lock = NSLock()
     private var cache: [CGWindowID: Snapshot] = [:]
     private var order: [CGWindowID] = []
+    private var frontShortcut: CGWindowID?
     private let maxCount = 10
-    /// Keep GPU snapshot memory modest (~96 MB including mipmaps).
-    private let maxBytes = 96 * 1024 * 1024
-    private let maxAge: TimeInterval = 90
+    private var maxBytes = 96 * 1024 * 1024
+    private var pressured = false
+    static let maxAge: TimeInterval = 6
 
     /// Cached shareable content + O(1) lookup dictionary by CGWindowID.
     private var content: SCShareableContent?
@@ -73,127 +90,294 @@ final class SnapshotService {
     private var inFlightContent: Task<Void, Never>?
 
     private var inFlight: [CGWindowID: InFlightEntry] = [:]
-    /// Monotonic generations prevent in-flight captures from re-populating cache after `forget`/`clearCache`.
-    private var globalGeneration: UInt64 = 0
-    private var windowGenerations: [CGWindowID: UInt64] = [:]
+    // Kept separately so a late OS callback remains charged even after forget/clear.
+    private var reservations: [UUID: CaptureAllocation] = [:]
 
-    /// Cached permission flag, refreshed periodically from the main thread.
-    private(set) var permitted = SnapshotService.hasPermission
+    private var reservedBytes: Int { reservations.values.reduce(0) { $0 + $1.bytes } }
+    private var residentBytes: Int { cache.values.reduce(0) { $0 + $1.estimatedBytes } }
+    private var captureLimit: Int { min(maxBytes, resources?.available(.capture) ?? maxBytes) }
 
-    func refreshPermission() {
-        let p = Self.hasPermission
-        lock.withLock { permitted = p }
+    private func reportLocked() {
+        resources?.report(.capture, bytes: residentBytes + reservedBytes)
     }
 
-    func latest(for id: CGWindowID) -> Snapshot? { lock.withLock { cache[id] } }
+    var inFlightStats: (count: Int, reservedBytes: Int, backgroundCount: Int) {
+        lock.withLock { (reservations.count, reservedBytes, reservations.values.filter(\.background).count) }
+    }
+    /// A new generation invalidates shareable-content requests. A unique token
+    /// per capture also protects a window ID reused after forget or resize.
+    private var generation: UInt64 = 0
+    private var collectionEnabled = true
+    var permitted: Bool { lock.withLock { permissionGranted } }
 
-    func forget(_ id: CGWindowID) {
+    /// Capture the session before queueing work. Pausing and immediately resuming
+    /// must not let a task from the previous scene start taking screenshots.
+    struct Session: Equatable { fileprivate let generation: UInt64 }
+    var session: Session { lock.withLock { Session(generation: generation) } }
+
+    private func acceptsLocked(_ session: Session?) -> Bool {
+        collectionEnabled && permissionGranted && (session == nil || session?.generation == generation)
+    }
+
+    func setCollectionEnabled(_ enabled: Bool) {
+        let cancel = lock.withLock { () -> (() -> Void)? in
+            guard collectionEnabled != enabled else { return nil }
+            collectionEnabled = enabled
+            if !enabled { return invalidateLocked() }
+            // Requests queued during the pause also belong to a retired session.
+            generation &+= 1
+            return nil
+        }
+        cancel?()
+    }
+
+    @discardableResult
+    func refreshPermission(_ granted: Bool = SnapshotService.hasPermission) -> Bool {
+        var cancel: (() -> Void)?
+        let changed = lock.withLock {
+            guard granted != permissionGranted else { return false }
+            permissionGranted = granted
+            if !granted { cancel = invalidateLocked() }
+            return true
+        }
+        cancel?()
+        return changed
+    }
+
+    func latest(for id: CGWindowID) -> Snapshot? {
+        lock.withLock { permissionGranted ? cache[id] : nil }
+    }
+
+    func recent(_ id: CGWindowID, frame: CGRect, maxAge: TimeInterval, session: Session? = nil) -> Snapshot? {
         lock.withLock {
-            windowGenerations[id, default: 0] &+= 1
-            cache[id] = nil
-            order.removeAll { $0 == id }
+            guard acceptsLocked(session), let snapshot = cache[id], snapshot.matches(frame, maxAge: maxAge) else { return nil }
+            return snapshot
         }
     }
 
+    /// Re-check retained task results just before using them on the main thread.
+    func isCurrent(_ snapshot: Snapshot) -> Bool {
+        lock.withLock { permissionGranted && cache[snapshot.windowID] === snapshot }
+    }
+
+    func forget(_ id: CGWindowID) {
+        let removed = lock.withLock {
+            cache[id] = nil
+            if id == frontShortcut { frontShortcut = nil }
+            order.removeAll { $0 == id }
+            reportLocked()
+            return inFlight.removeValue(forKey: id)
+        }
+        removed?.task.cancel()
+    }
+
+    /// Invalidate only obsolete geometry. A delayed movement notification must not
+    /// cancel a newer shortcut capture already using the correct frame.
+    func discardMoved(_ id: CGWindowID, frame: CGRect) {
+        let stale = lock.withLock { () -> InFlightEntry? in
+            if let image = cache[id], !Snapshot.sameFrame(image.frame, frame) {
+                cache[id] = nil
+                order.removeAll { $0 == id }
+                reportLocked()
+            }
+            guard let original = inFlight[id]?.expectedFrame, !Snapshot.sameFrame(original, frame) else { return nil }
+            return inFlight.removeValue(forKey: id)
+        }
+        stale?.task.cancel()
+    }
+
+    /// Returns true when entering memory pressure invalidated every retained frame.
+    @discardableResult
+    func setBudget(megabytes: Int, pressured: Bool) -> Bool {
+        let cancel = lock.withLock { () -> (() -> Void)? in
+            maxBytes = max(1, megabytes) * 1024 * 1024
+            let release = pressured && !self.pressured
+            self.pressured = pressured
+            if release { return invalidateLocked() }
+            trimLocked()
+            return nil
+        }
+        cancel?()
+        return cancel != nil
+    }
+
     func clearCache() {
-        lock.withLock {
-            globalGeneration &+= 1
-            cache.removeAll()
-            order.removeAll()
+        let cancel = lock.withLock { invalidateLocked() }
+        cancel()
+    }
+
+    private func invalidateLocked() -> () -> Void {
+        generation &+= 1
+        cache.removeAll()
+        order.removeAll()
+        frontShortcut = nil
+        content = nil
+        windowMap.removeAll()
+        contentTime = .distantPast
+        let fetch = inFlightContent, pending = Array(inFlight.values)
+        inFlightContent = nil
+        inFlight.removeAll()
+        reportLocked()
+        // A cancellation handler may run synchronously. Never invoke it under lock.
+        return {
+            fetch?.cancel()
+            for entry in pending { entry.task.cancel() }
         }
     }
 
     /// Live cache statistics for Diagnostics.
     var cacheStats: (count: Int, bytes: Int) {
         lock.withLock {
-            (cache.count, cache.values.reduce(0) { $0 + $1.estimatedBytes })
+            (cache.count, residentBytes)
         }
     }
 
-    /// Drops expired textures so idle memory stays low, while keeping active focused windows fresh.
-    func pruneExpired(keeping keepIDs: Set<CGWindowID> = []) {
-        let now = Date()
+    /// Manual cleanup leaves pending uploads and active close/quit handoffs intact.
+    func trimIdleCache() {
         lock.withLock {
-            let stale = cache.filter { !keepIDs.contains($0.key) && now.timeIntervalSince($0.value.time) > maxAge }.map(\.key)
-            for id in stale {
-                cache[id] = nil
-                order.removeAll { $0 == id }
+            cache = cache.filter { id, snapshot in
+                inFlight[id] != nil || snapshot.isIntent || (id == frontShortcut && snapshot.age < 2)
             }
+            order.removeAll { cache[$0] == nil }
+            reportLocked()
+        }
+    }
+
+    /// Expired foreground captures are no more useful than expired background captures.
+    func pruneExpired() {
+        lock.withLock {
+            // After 15 s the next capture will refresh the window list anyway.
+            if inFlight.isEmpty && inFlightContent == nil && Date().timeIntervalSince(contentTime) > 15 && content != nil {
+                windowMap.removeAll()
+                content = nil
+                contentTime = .distantPast
+            }
+            let stale = cache.filter { $0.value.age >= Self.maxAge || $0.value.age < 0 }.map(\.key)
+            guard !stale.isEmpty else { return }
+            for id in stale { cache[id] = nil }
+            reportLocked()
+            order.removeAll { cache[$0] == nil }
         }
     }
 
     private static func framesCompatible(_ a: CGRect?, _ b: CGRect?) -> Bool {
-        guard let a, let b, a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return true }
-        let dw = abs(a.width - b.width) / max(b.width, 1)
-        let dh = abs(a.height - b.height) / max(b.height, 1)
-        return dw < 0.08 && dh < 0.08
+        guard let a, let b else { return a == b }
+        return Snapshot.sameFrame(a, b)
     }
 
     /// Takes a fresh picture of a window. Compatible concurrent requests share one capture;
     /// intent requests upgrade priority and incompatible resized requests launch fresh.
-    func capture(_ id: CGWindowID, intent: Bool, expectedFrame: CGRect? = nil) async -> Snapshot? {
-        guard lock.withLock({ permitted }) else { return nil }
-        let entry: InFlightEntry = lock.withLock {
-            let gGen = globalGeneration
-            let wGen = windowGenerations[id, default: 0]
-            if let existing = inFlight[id],
-               existing.globalGen == gGen,
-               existing.windowGen == wGen,
-               Self.framesCompatible(existing.expectedFrame, expectedFrame) {
-                if intent { existing.isIntent = true }
-                return existing
-            }
-            let token = UUID()
-            let t = Task.detached(priority: .userInitiated) { [weak self] () -> Snapshot? in
-                guard let self else { return nil }
-                let snap = await self.performCapture(id, token: token, globalGen: gGen, windowGen: wGen,
-                                                     initialIntent: intent, expectedFrame: expectedFrame)
-                self.clearInFlight(id: id, token: token)
-                return snap
-            }
-            let e = InFlightEntry(token: token, globalGen: gGen, windowGen: wGen, isIntent: intent,
-                                  expectedFrame: expectedFrame, task: t)
-            inFlight[id] = e
-            return e
+    func capture(_ id: CGWindowID, intent: Bool, expectedFrame: CGRect? = nil,
+                 reusingWithin: TimeInterval = 0, session: Session? = nil) async -> Snapshot? {
+        if reusingWithin > 0, let frame = expectedFrame,
+           let cached = recent(id, frame: frame, maxAge: reusingWithin, session: session) {
+            return cached
         }
-        return await entry.task.value
+        let task = beginCapture(id, intent: intent, expectedFrame: expectedFrame, session: session)
+        guard let snapshot = await task?.value, isCurrent(snapshot),
+              expectedFrame.map({ snapshot.matches($0, maxAge: Self.maxAge) }) ?? true else { return nil }
+        return snapshot
     }
 
-    private func clearInFlight(id: CGWindowID, token: UUID) {
-        lock.withLock {
-            if inFlight[id]?.token == token { inFlight[id] = nil }
+    /// Start the front window first. Use only the front result to release the
+    /// shortcut. Background captures are opportunistic and cancelled by forget.
+    func captureForShortcut(front: WindowInfo, background: [WindowInfo],
+                            reusingWithin: TimeInterval = 0, session: Session? = nil) async -> Snapshot? {
+        // Keep the front image protected even when it was a cache hit from a regular focus capture.
+        guard lock.withLock({ () -> Bool in
+            guard acceptsLocked(session) else { return false }
+            frontShortcut = front.windowID
+            return true
+        }) else { return nil }
+        let cached = recent(front.windowID, frame: front.frame, maxAge: reusingWithin, session: session)
+        let task = cached == nil ? beginCapture(front.windowID, intent: true, expectedFrame: front.frame,
+                                                session: session, multiWindow: !background.isEmpty) : nil
+        guard cached != nil || task != nil else { return nil }
+        // Spend spare room on the nearest visible windows first. Never queue
+        // captures that could start after the shortcut has already been released.
+        for other in background.reversed() where latest(for: other.windowID)?.matchesQuitFrame(other.frame) != true {
+            _ = beginCapture(other.windowID, intent: false, expectedFrame: other.frame, session: session, background: true)
         }
+        if let cached { return cached }
+        guard let snapshot = await task?.value, isCurrent(snapshot), snapshot.matchesQuitFrame(front.frame) else { return nil }
+        return snapshot
+    }
+
+    private func reserveLocked(_ id: CGWindowID, frame: CGRect?, background: Bool, multiWindow: Bool,
+                               token: UUID) -> CaptureAllocation? {
+        let budget = captureLimit
+        if background {
+            let limit = CaptureAllocation.backgroundLimit(budget: budget, pressured: pressured)
+            guard reservations.values.filter(\.background).count < limit else { return nil }
+        }
+        var available = budget - reservedBytes
+        for (key, image) in cache {
+            // Background windows may use spare room only. Keep the foreground
+            // fallback if the fresh capture fails, and protect recent intents.
+            if background || key == id || ((image.isIntent || key == frontShortcut) && image.age < 2) {
+                available -= image.estimatedBytes
+            }
+        }
+        guard let allocation = CaptureAllocation.make(frame: frame, budget: budget, available: available,
+                                                       background: background, multiWindow: multiWindow,
+                                                       suppliedImage: imageSource != nil) else { return nil }
+        reservations[token] = allocation
+        trimLocked(protecting: id)
+        return allocation
+    }
+
+    private func beginCapture(_ id: CGWindowID, intent: Bool, expectedFrame: CGRect?, session: Session?,
+                              background: Bool = false, multiWindow: Bool = false) -> Task<Snapshot?, Never>? {
+        var superseded: Task<Snapshot?, Never>?
+        let task: Task<Snapshot?, Never>? = lock.withLock {
+            guard acceptsLocked(session), !Task.isCancelled else { return nil }
+            let now = Date()
+            if let existing = inFlight[id], Self.framesCompatible(existing.expectedFrame, expectedFrame),
+               now.timeIntervalSince(existing.started) < (intent ? 0.25 : 1.0) {
+                if intent { inFlight[id]?.isIntent = true }
+                return existing.task
+            }
+            let token = UUID()
+            guard let allocation = reserveLocked(id, frame: expectedFrame, background: background,
+                                                 multiWindow: multiWindow, token: token) else { return nil }
+            superseded = inFlight[id]?.task
+            let start = ProcessInfo.processInfo.systemUptime
+            let task = Task.detached(priority: background ? .utility : .userInitiated) { [weak self] () -> Snapshot? in
+                guard let self else { return nil }
+                var completed = false
+                defer {
+                    self.lock.withLock {
+                        if self.reservations.removeValue(forKey: token) != nil { self.reportLocked() }
+                        if self.inFlight[id]?.token == token { self.inFlight[id] = nil }
+                    }
+                    if !background && self.imageSource == nil {
+                        let elapsed = ProcessInfo.processInfo.systemUptime - start
+                        if completed || elapsed >= 0.020 { InputDeadline.shared.record(elapsed) }
+                    }
+                }
+                guard !Task.isCancelled else { return nil }
+                let result: (image: CGImage, frame: CGRect)?
+                if let source = self.imageSource {
+                    result = await source(id, expectedFrame)
+                } else {
+                    result = await self.captureImage(id, expectedFrame: expectedFrame, allocation: allocation)
+                }
+                guard let result, !Task.isCancelled, allocation.fits(result.image), Date().timeIntervalSince(now) < Self.maxAge,
+                      expectedFrame.map({ Snapshot.sameFrame(result.frame, $0) }) ?? true,
+                      self.lock.withLock({ self.permissionGranted && self.inFlight[id]?.token == token }),
+                      let upload = Renderer.shared.uploadTexture(from: result.image) else { return nil }
+                let snapshot = self.store(id, upload: upload, frame: result.frame, token: token)
+                completed = snapshot != nil
+                return snapshot
+            }
+            inFlight[id] = InFlightEntry(token: token, isIntent: intent, expectedFrame: expectedFrame, started: now, task: task)
+            return task
+        }
+        superseded?.cancel()
+        return task
     }
 
     func isCapturing(_ id: CGWindowID) -> Bool { lock.withLock { inFlight[id] != nil } }
-
-    private final class ResumeOnce: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cont: CheckedContinuation<Void, Never>?
-        init(_ cont: CheckedContinuation<Void, Never>) { self.cont = cont }
-        func resume() {
-            let c: CheckedContinuation<Void, Never>? = lock.withLock {
-                defer { cont = nil }
-                return cont
-            }
-            c?.resume()
-        }
-    }
-
-    /// Awaits an in-flight capture with a true hard timeout (returns immediately when either completes).
-    func waitForCapture(_ id: CGWindowID, timeout: TimeInterval) async {
-        guard let task = lock.withLock({ inFlight[id]?.task }) else { return }
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            let gate = ResumeOnce(cont)
-            Task.detached(priority: .userInitiated) {
-                _ = await task.value
-                gate.resume()
-            }
-            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + max(timeout, 0.01)) {
-                gate.resume()
-            }
-        }
-    }
 
     private func scWindow(_ id: CGWindowID) -> (window: SCWindow, age: TimeInterval)? {
         lock.withLock {
@@ -211,24 +395,31 @@ final class SnapshotService {
     }
 
     /// Coalesces concurrent `SCShareableContent` refreshes into a single IPC call.
-    func refreshContent(force: Bool = false) async {
+    func refreshContent(force: Bool = false, session: Session? = nil) async {
         let taskToAwait: Task<Void, Never>? = lock.withLock {
+            guard acceptsLocked(session), !Task.isCancelled else { return nil }
             if let existing = inFlightContent { return existing }
+            let requested = generation
             if !force && Date().timeIntervalSince(contentTime) < 0.25 { return nil }
             let t = Task.detached(priority: .userInitiated) { [weak self] in
                 do {
+                    try Task.checkCancellation()
                     let c = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                     var map: [CGWindowID: SCWindow] = [:]
                     map.reserveCapacity(c.windows.count)
                     for w in c.windows { map[w.windowID] = w }
                     self?.lock.withLock {
+                        guard self?.generation == requested, self?.permissionGranted == true else { return }
                         self?.content = c
                         self?.windowMap = map
                         self?.contentTime = Date()
                         self?.inFlightContent = nil
                     }
                 } catch {
-                    self?.lock.withLock { self?.inFlightContent = nil }
+                    self?.lock.withLock {
+                        if self?.generation == requested { self?.inFlightContent = nil }
+                    }
+                    guard !Task.isCancelled else { return }
                     log.error("shareable content failed: \(error.localizedDescription, privacy: .public)")
                 }
             }
@@ -238,80 +429,83 @@ final class SnapshotService {
         await taskToAwait?.value
     }
 
-    private func performCapture(_ id: CGWindowID, token: UUID, globalGen: UInt64, windowGen: UInt64,
-                                initialIntent: Bool, expectedFrame: CGRect?) async -> Snapshot? {
-        let liveFrame = Self.liveBounds(for: id) ?? expectedFrame
+    private func captureImage(_ id: CGWindowID, expectedFrame: CGRect?,
+                              allocation: CaptureAllocation) async -> (image: CGImage, frame: CGRect)? {
+        guard let liveFrame = Self.liveBounds(for: id) else { return nil }
+        if let expectedFrame, !Snapshot.sameFrame(liveFrame, expectedFrame) {
+            // A move may have happened before AX delivered its coalesced frame update.
+            lock.withLock {
+                if let item = cache[id], !Snapshot.sameFrame(item.frame, liveFrame) {
+                    cache[id] = nil
+                    order.removeAll { $0 == id }
+                    reportLocked()
+                }
+            }
+            return nil
+        }
         var cached = scWindow(id)
-        let sizeMismatch: Bool = {
-            guard let w = cached?.window, let live = liveFrame, live.width > 0, live.height > 0 else { return false }
-            let dw = abs(w.frame.width - live.width) / max(live.width, 1)
-            let dh = abs(w.frame.height - live.height) / max(live.height, 1)
-            return dw > 0.08 || dh > 0.08
-        }()
-        if cached == nil || sizeMismatch || (cached?.age ?? 999) > 15 {
+        let geometryChanged = cached.map { !Self.framesCompatible($0.window.frame, liveFrame) } ?? true
+        if geometryChanged || (cached?.age ?? 999) > 15 {
             await refreshContent(force: true)
             cached = scWindow(id)
         }
-        guard let window = cached?.window else { return nil }
+        guard !Task.isCancelled, permitted, let window = cached?.window else { return nil }
 
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let config = SCStreamConfiguration()
         let scale = max(CGFloat(filter.pointPixelScale), 1)
-        let actualFrame = liveFrame ?? (filter.contentRect.width > 0 ? filter.contentRect : window.frame)
-        var w = actualFrame.width * scale
-        var h = actualFrame.height * scale
-        let maxDim: CGFloat = 3200
-        if max(w, h) > maxDim { let k = maxDim / max(w, h); w *= k; h *= k }
-        guard w >= 8, h >= 8 else { return nil }
-        config.width = Int(w.rounded())
-        config.height = Int(h.rounded())
+        guard let size = allocation.dimensions(frame: liveFrame, scale: scale) else { return nil }
+        config.width = size.width
+        config.height = size.height
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
         config.shouldBeOpaque = false
         config.captureResolution = .best
         // Match wide-gamut Display P3 on Apple Silicon displays to prevent saturation/brightness shifts at handoff.
-        let csName: CFString = CGColorSpace.displayP3
-        config.colorSpaceName = csName
+        config.colorSpaceName = CGColorSpace.displayP3
         config.pixelFormat = kCVPixelFormatType_32BGRA
 
         do {
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            // Check generation before uploading GPU texture if cache was cleared / window forgotten mid-flight.
-            let stillValid: Bool = lock.withLock {
-                globalGeneration == globalGen && windowGenerations[id, default: 0] == windowGen
-            }
-            guard stillValid else { return nil }
-            guard let tex = Renderer.shared.makeTexture(from: image) else { return nil }
-            let capturedCS = image.colorSpace ?? CGColorSpace(name: csName) ?? CGColorSpace(name: CGColorSpace.sRGB)!
-            let finalIntent: Bool = lock.withLock {
-                (inFlight[id]?.token == token ? inFlight[id]?.isIntent : nil) ?? initialIntent
-            }
-            let snap = Snapshot(windowID: id, texture: tex, colorSpace: capturedCS, frame: actualFrame, time: Date(), isIntent: finalIntent)
-            return store(snap, globalGen: globalGen, windowGen: windowGen) ? snap : nil
+            return (image, liveFrame)
         } catch {
+            guard !Task.isCancelled else { return nil }
             log.error("capture \(id) failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }
 
-    @discardableResult
-    private func store(_ s: Snapshot, globalGen: UInt64, windowGen: UInt64) -> Bool {
+    private func store(_ id: CGWindowID, upload: (texture: MTLTexture, colorSpace: CGColorSpace),
+                       frame: CGRect, token: UUID) -> Snapshot? {
         lock.withLock {
-            guard globalGeneration == globalGen,
-                  windowGenerations[s.windowID, default: 0] == windowGen else { return false }
+            guard permissionGranted, let request = inFlight[id], request.token == token else { return nil }
             // Never let a background refresh replace a fresh intent snapshot.
-            if let existing = cache[s.windowID], existing.isIntent, existing.age < 2, !s.isIntent { return false }
-            cache[s.windowID] = s
-            order.removeAll { $0 == s.windowID }
-            order.append(s.windowID)
-            var totalBytes = cache.values.reduce(0) { $0 + $1.estimatedBytes }
-            while order.count > maxCount || (totalBytes > maxBytes && order.count > 1) {
-                let old = order.removeFirst()
-                if let removed = cache.removeValue(forKey: old) {
-                    totalBytes -= removed.estimatedBytes
-                }
+            if let existing = cache[id], existing.isIntent, !request.isIntent, existing.matches(frame, maxAge: 2) {
+                return existing
             }
-            return true
+            let snapshot = Snapshot(windowID: id, texture: upload.texture, colorSpace: upload.colorSpace,
+                                    frame: frame, time: request.started, isIntent: request.isIntent)
+            reservations[token] = nil // transfer this charge to the resident texture atomically
+            cache[id] = snapshot
+            order.removeAll { $0 == id }
+            order.append(id)
+            trimLocked()
+            return cache[id]
+        }
+    }
+
+    private func trimLocked(protecting id: CGWindowID? = nil) {
+        defer { reportLocked() }
+        var total = reservedBytes + residentBytes
+        let budget = captureLimit
+        while !order.isEmpty && (order.count > maxCount || total > budget) {
+            // Background quit captures must not evict the front window while its key is held.
+            let victim = order.firstIndex {
+                guard let entry = cache[$0] else { return true }
+                return $0 != id && ((!entry.isIntent && frontShortcut != $0) || entry.age >= 2)
+            } ?? order.firstIndex { $0 != frontShortcut } ?? 0
+            let old = order.remove(at: victim)
+            if let removed = cache.removeValue(forKey: old) { total -= removed.estimatedBytes }
         }
     }
 }

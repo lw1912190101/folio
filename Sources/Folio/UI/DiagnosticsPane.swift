@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Metal
 import SwiftUI
 
@@ -6,8 +7,17 @@ import SwiftUI
 struct DiagnosticsPane: View {
     @ObservedObject private var engine = ExitEngine.shared
     @ObservedObject private var library = EffectLibrary.shared
-    @ObservedObject private var updater = UpdateChecker.shared
+    @State private var latency: (count: Int, p95Ms: Double?) = (0, nil)
 
+    @State private var graphics = ResourceBudget.shared.snapshot
+    @State private var visible = false
+    @State private var previous: ProcessMetrics?
+    @State private var cpu: Double?
+    @State private var frames = WindowRenderMetrics.shared.snapshot
+    @State private var history = WindowRenderMetrics.shared.history
+    @State private var asOf = Date()
+    @State private var refreshID = 0
+    @State private var captures = (count: 0, reservedBytes: 0, backgroundCount: 0)
     @State private var ax = AX.isTrusted()
     @State private var screen = SnapshotService.hasPermission
     @State private var cacheCount = 0
@@ -26,18 +36,48 @@ struct DiagnosticsPane: View {
             VStack(alignment: .leading, spacing: 24) {
                 Text(SettingsTab.diagnostics.title).font(Studio.heading).foregroundStyle(Studio.ink)
                 permissionsSection
-                updatesSection
+                UpdatePane()
+                HealthCheckView()
                 telemetrySection
+                PerformanceHistoryView(visible: visible)
                 activitySection
             }
             .padding(.horizontal, 28)
             .padding(.vertical, 18)
         }
-        .task {
-            while !Task.isCancelled {
+        .onAppear { visibilityChanged() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { _ in
+            visibilityChanged()
+        }
+        .onDisappear { visible = false }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            if visible { refreshID &+= 1 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if visible { refreshID &+= 1 }
+        }
+        .onReceive(engine.$recentActivity.dropFirst()) { _ in
+            if visible { refreshID &+= 1 }
+        }
+        .onReceive(WindowRenderMetrics.shared.changes
+            .throttle(for: .milliseconds(250), scheduler: DispatchQueue.main, latest: true)) {
+            if visible { refreshID &+= 1 }
+        }
+        .task(id: visible ? refreshID : -1) {
+            guard visible else { previous = nil; return }
+            // Sample on demand. Each burst has a settling sample, a four-second
+            // reset and a final chart expiry. There is no idle sampling loop.
+            refreshLiveStats()
+            do {
+                try await Task.sleep(for: .milliseconds(450))
                 refreshLiveStats()
-                try? await Task.sleep(for: .seconds(1))
-            }
+                guard !history.isEmpty || frames.presentationCount > 0 else { return }
+                try await Task.sleep(for: .seconds(4))
+                refreshLiveStats()
+                guard let latest = history.last else { return }
+                try await Task.sleep(for: .seconds(60 - latest.ageSeconds))
+                refreshLiveStats()
+            } catch { return }
         }
     }
 
@@ -57,8 +97,8 @@ struct DiagnosticsPane: View {
                         granted: ax,
                         required: true,
                         title: T("Accessibility", "辅助功能"),
-                        detail: T("Detects windows opening, closing and minimizing, and holds ⌘W / ⌘Q / ⌘M briefly for the true last frame.",
-                                  "感知窗口打开、关闭与最小化，并在按下 ⌘W / ⌘Q / ⌘M 时短暂停留拍下真实最后一帧。"),
+                        detail: T("Detects window events and lets Folio briefly hold ⌘W or ⌘Q for capture. ⌘M always goes through immediately.",
+                                  "检测窗口事件，并允许 Folio 短暂拦截 ⌘W 或 ⌘Q 以捕捉最后一帧。⌘M 始终直接放行。"),
                         action: {
                             _ = AX.isTrusted(prompt: true)
                             openPrefs("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
@@ -69,8 +109,8 @@ struct DiagnosticsPane: View {
                         granted: screen,
                         required: false,
                         title: T("Screen Recording", "屏幕录制"),
-                        detail: T("Optional: captures the real window surface instead of an app-icon stand-in card.",
-                                  "可选：开启后动效从窗口真实画面开始，未开启时将使用带 App 图标的磨砂卡片代替。"),
+                        detail: T("Optional for effects that transform window contents. Particle exits require no screenshots.",
+                                  "窗口变形可使用实景截图。纯粒子退场无需截图，未授权时也能播放。"),
                         action: {
                             SnapshotService.requestPermission()
                             openPrefs("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
@@ -94,195 +134,6 @@ struct DiagnosticsPane: View {
         }
     }
 
-    // MARK: Software Updates
-
-    private var updatesSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            StudioSectionHeader(
-                T("Software Updates", "软件更新"),
-                subtitle: T("Manually check GitHub Releases for new versions of Folio — zero background polling.",
-                            "只在你点击检查更新时访问 GitHub。")
-            ) {
-                Button {
-                    updater.openReleasesPage(updater.availableRelease)
-                } label: {
-                    Label("GitHub Releases", systemImage: "arrow.up.right.square")
-                }
-                .controlSize(.small)
-            }
-
-            StudioCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .center, spacing: 12) {
-                        FolioEmblemView(size: 36, active: true)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text("Folio v\(updater.currentVersion)")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                updateStatusBadge
-                            }
-                            updateStatusCaption
-                        }
-
-                        Spacer(minLength: 10)
-
-                        updateActionControls
-                    }
-
-                    if case .updateAvailable(let info) = updater.state {
-                        Divider().opacity(0.5)
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                if let asset = info.assetName {
-                                    Label(asset + (info.formattedSize.map { " · \($0)" } ?? ""),
-                                          systemImage: "shippingbox")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                if let published = info.publishedAt {
-                                    Text("· " + DateFormatter.localizedString(from: published, dateStyle: .medium, timeStyle: .none))
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
-                                Spacer(minLength: 6)
-                                Button(T("Release Page", "查看发布页")) {
-                                    updater.openReleasesPage(info)
-                                }
-                                .buttonStyle(.link)
-                                .font(.caption)
-                            }
-
-                            if !info.notes.isEmpty {
-                                ScrollView {
-                                    Text(info.notes)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .frame(maxHeight: 108)
-                                .padding(10)
-                                .background(
-                                    RoundedRectangle(cornerRadius: Studio.innerRadius, style: .continuous)
-                                        .fill(Color.primary.opacity(0.04))
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var updateStatusBadge: some View {
-        switch updater.state {
-        case .idle:
-            Text(T("Manual Check", "手动检测"))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6).padding(.vertical, 1.5)
-                .background(Capsule().fill(Color.primary.opacity(0.08)))
-        case .checking:
-            Text(T("Checking…", "检测中…"))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.blue)
-                .padding(.horizontal, 6).padding(.vertical, 1.5)
-                .background(Capsule().fill(Color.blue.opacity(0.15)))
-        case .upToDate:
-            Text(T("Up to Date", "已是最新"))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.green)
-                .padding(.horizontal, 6).padding(.vertical, 1.5)
-                .background(Capsule().fill(Color.green.opacity(0.15)))
-        case .updateAvailable(let info):
-            Text(T("v\(info.version) Available", "发现 v\(info.version)"))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(Studio.coral)
-                .padding(.horizontal, 6).padding(.vertical, 1.5)
-                .background(Capsule().fill(Studio.coral.opacity(0.16)))
-        case .failed:
-            Text(T("Check Failed", "检测失败"))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 6).padding(.vertical, 1.5)
-                .background(Capsule().fill(Color.orange.opacity(0.16)))
-        }
-    }
-
-    @ViewBuilder
-    private var updateStatusCaption: some View {
-        switch updater.state {
-        case .idle:
-            Text(T("Click Check for Updates to query the latest release on GitHub.",
-                   "点击右侧按钮立即检测 GitHub 最新发行版。"))
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        case .checking:
-            Text(T("Connecting to GitHub Releases…",
-                   "正在连接 GitHub Releases 获取最新版本信息…"))
-                .font(.caption).foregroundStyle(.secondary)
-        case .upToDate(let latest, let checkedAt):
-            Text(T("Latest release is v\(latest) · Checked at \(Self.timeFormatter.string(from: checkedAt))",
-                   "当前已是最新版本（v\(latest)）· 检测于 \(Self.timeFormatter.string(from: checkedAt))"))
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        case .updateAvailable(let info):
-            Text(T("Folio v\(info.version) is ready to download from GitHub Releases.",
-                   "检测到新版本 Folio v\(info.version)，可一键前往下载安装包。"))
-                .font(.caption).foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-        case .failed(let message):
-            Text(message)
-                .font(.caption).foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    @ViewBuilder
-    private var updateActionControls: some View {
-        switch updater.state {
-        case .checking:
-            Button {} label: {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text(T("Checking…", "检测中…"))
-                }
-            }
-            .controlSize(.small)
-            .disabled(true)
-        case .updateAvailable(let info):
-            HStack(spacing: 6) {
-                Button {
-                    updater.checkForUpdates()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .controlSize(.small)
-                .help(T("Check Again", "重新检测"))
-
-                Button {
-                    updater.openDownload(info)
-                } label: {
-                    Label(T("Download", "下载更新"), systemImage: "arrow.down.circle.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Studio.coral)
-                .controlSize(.small)
-            }
-        case .idle, .upToDate, .failed:
-            Button {
-                updater.checkForUpdates()
-            } label: {
-                Label(T("Check for Updates", "检查更新"), systemImage: "arrow.triangle.2.circlepath")
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-    }
-
     // MARK: Telemetry & GPU Benchmark
 
     private var telemetrySection: some View {
@@ -294,9 +145,15 @@ struct DiagnosticsPane: View {
                 T("Engine & GPU Health", "引擎与 GPU 状态")
             ) {
                 HStack(spacing: 8) {
+                    Button { refreshID &+= 1 } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .help(T("Refresh diagnostics", "刷新诊断数据"))
+                    .accessibilityLabel(T("Refresh diagnostics", "刷新诊断数据"))
                     Button {
                         engine.snapshots.clearCache()
-                        refreshLiveStats()
+                        refreshID &+= 1
                     } label: {
                         Label(T("Clear Cache", "清空截图缓存"), systemImage: "trash")
                     }
@@ -316,21 +173,85 @@ struct DiagnosticsPane: View {
             }
 
             StudioCard {
-                HStack(spacing: 12) {
-                    MetricTile(label: T("Metal Device", "Metal 显卡"),
-                               value: gpuName)
-                    Divider()
-                    MetricTile(label: T("Compiled Shaders", "已编译着色器"),
-                               value: "\(readyCount) / \(library.effects.count)")
-                    Divider()
-                    MetricTile(label: T("Snapshot Cache", "显存截图缓存"),
-                               value: String(format: "%d · %.1f MB", cacheCount, cacheMB))
-                    Divider()
-                    MetricTile(label: T("Event Tap", "快捷键捕获器"),
-                               value: engine.interceptor.isRunning ? T("Active", "运行中") : T("Standby", "待机"))
-                }.fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        MetricTile(label: T("Metal Device", "Metal 显卡"),
+                                   value: gpuName)
+                        Divider()
+                        MetricTile(label: T("Ready on demand", "按需就绪"),
+                                   value: "\(readyCount) / \(library.effects.count)")
+                        Divider()
+                        MetricTile(label: T("Snapshot Cache", "显存截图缓存"),
+                                   value: String(format: "%d · %.1f MB", cacheCount, cacheMB))
+                        Divider()
+                        MetricTile(label: T("Event Tap", "快捷键捕获器"),
+                                   value: engine.interceptor.isRunning ? T("Active", "运行中") : T("Standby", "待机"))
+                    }.fixedSize(horizontal: false, vertical: true)
+                    let amount = String(format: "%.1f / %d MB", Double(graphics.total) / 1_048_576, graphics.limit / 1_048_576)
+                    HStack {
+                        Text(T("Graphics budget  ", "图形预算  ") + amount).font(.caption.weight(.medium).monospacedDigit())
+                        Spacer()
+                        Button(T("Release idle resources", "回收闲置资源")) {
+                            PerformanceHistory.releaseIdle()
+                            refreshID &+= 1
+                        }.controlSize(.small).disabled(benchRunning || UpdateChecker.shared.monitoring)
+                    }
+                    let parts = [graphics.capture, graphics.render, graphics.thumbnail].map {
+                        String(format: "%.1f", Double($0) / 1_048_576)
+                    }
+                    Text(T("Capture \(parts[0]) · Animation \(parts[1]) · Previews \(parts[2]) MB (estimates)",
+                           "截图 \(parts[0]) · 动画 \(parts[1]) · 缩略图 \(parts[2]) MB（估算）"))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    let reserved = String(format: "%.1f MB", Double(captures.reservedBytes) / 1_048_576)
+                    Text(T("Captures in flight \(captures.count) · Background \(captures.backgroundCount) · Reserved \(reserved)",
+                           "正在截图 \(captures.count) 个 · 其中后台 \(captures.backgroundCount) 个 · 已预留 \(reserved)"))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }
 
+            StudioCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        MetricTile(label: "Folio CPU", value: cpu.map { String(format: "%.1f%%", $0) } ?? "—")
+                        Divider()
+                        MetricTile(label: T("Memory", "内存占用"),
+                                   value: previous?.physicalMB.map { String(format: "%.1f MB", $0) } ?? "—")
+                        Divider()
+                        MetricTile(label: T("Mean GPU", "GPU 平均"),
+                                   value: frames.gpuMS.map { String(format: "%.2f ms", $0) } ?? "—")
+                        Divider()
+                        MetricTile(label: "GPU P95",
+                                   value: frames.gpuP95MS.map { String(format: "%.2f ms", $0) } ?? "—")
+                        Divider()
+                        MetricTile(label: T("Est. drops", "估算掉帧率"),
+                                   value: frames.droppedPercent.map { String(format: "%.1f%%", $0) } ?? "—")
+                    }.fixedSize(horizontal: false, vertical: true)
+                    let cadence = frames.actualFPS.map { String(format: "%.1f FPS", $0) } ?? "—"
+                    Text(T("Presented  \(cadence) · \(frames.presentationSamples) intervals · \(frames.reducedCount) reduced frames",
+                           "上屏帧率  \(cadence) · 采样 \(frames.presentationSamples) 个间隔 · 降分辨率 \(frames.reducedCount) 帧"))
+                        .font(.caption.monospacedDigit()).foregroundStyle(Studio.accent)
+                    Text(T("CPU per core · Live animations over 4s · \(frames.frameCount) frames · Drops estimated from submission intervals",
+                           "CPU 按单核计 · 近 4 秒真实窗口动效 \(frames.frameCount) 帧 · 按提交间隔估算掉帧率"))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            StudioCard(padding: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    PresentationTimingView(frames: frames)
+                    Text(T("The first moving frame on the main part of each window is counted. Previews and held still frames are excluded.",
+                           "仅统计窗口占用面积最大屏幕上的首个动态帧，不含预览和预置静止画面。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                    Divider()
+                    RenderHistoryView(points: history, asOf: Self.timeFormatter.string(from: asOf))
+                }
+            }
+
+            if let p95 = latency.p95Ms {
+                Text(T("Shortcut release P95 · ", "快捷键放行延迟 P95 · ") + String(format: "%.1f ms", p95)
+                     + T(" · Last \(latency.count) held shortcuts, including timeouts", " · 最近 \(latency.count) 次暂缓的快捷键，含超时"))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
             if !benchResults.isEmpty {
                 StudioCard(padding: 14) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -373,7 +294,7 @@ struct DiagnosticsPane: View {
             StudioSectionHeader(
                 T("Live Window Activity", "实时窗口事件日志"),
                 subtitle: T("Shows what played and why any window was skipped.",
-                            "记录最近触发的窗口动效（实景/卡片）及跳过原因，便于排查。")
+                            "查看真实窗口的播放方式、轻量退场和跳过原因。")
             ) {
                 if !engine.recentActivity.isEmpty {
                     Button(T("Clear", "清空")) { engine.clearActivity() }
@@ -406,10 +327,11 @@ struct DiagnosticsPane: View {
                                     Text(reason).font(.caption).foregroundStyle(.orange)
                                 } else if let effect = item.effectName {
                                     Text(effect).font(.caption.weight(.medium))
-                                    Text(item.hasSnapshot ? T("Live", "实景") : T("Card", "卡片"))
+                                    Text(item.source.label)
+                                        .help(item.sourceDetail ?? item.source.label)
                                         .font(.caption2.weight(.semibold))
                                         .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                        .background(Capsule().fill((item.hasSnapshot ? Color.green : Color.orange).opacity(0.18)))
+                                        .background(Capsule().fill(item.source.tint.opacity(0.16)))
                                 }
                             }
                             .padding(.horizontal, 4)
@@ -423,7 +345,27 @@ struct DiagnosticsPane: View {
 
     // MARK: Actions
 
+    private func visibilityChanged() {
+        visible = NSApp.windows.contains { $0 is FolioWindow && $0.occlusionState.contains(.visible) }
+            || CommandLine.arguments.contains("--snapshot-ui")
+    }
+
     private func refreshLiveStats() {
+        let now = ProcessMetrics.sample()
+        if let percent = now.cpuPercent(since: previous) {
+            cpu = percent
+            previous = now
+        } else if previous == nil {
+            cpu = nil
+            previous = now
+        }
+        graphics = ResourceBudget.shared.snapshot
+        frames = WindowRenderMetrics.shared.snapshot
+        history = WindowRenderMetrics.shared.history
+        asOf = Date()
+        PerformanceHistory.shared.process(memory: now.physicalMB, cpu: nil, at: asOf)
+        captures = engine.snapshots.inFlightStats
+        latency = engine.interceptor.shortcutLatency
         ax = AX.isTrusted()
         screen = SnapshotService.hasPermission
         let stats = engine.snapshots.cacheStats
@@ -435,14 +377,25 @@ struct DiagnosticsPane: View {
         if let u = URL(string: url) { NSWorkspace.shared.open(u) }
     }
 
+    @MainActor
     private func runBenchmark() {
         benchRunning = true
-        let items: [(id: String, name: String, duration: Double, padding: CGFloat?, pipeline: MTLRenderPipelineState)] =
-            library.effects.compactMap { e in
-                guard let ps = e.pipeline else { return nil }
-                return (e.id, e.meta.displayName, e.meta.duration, e.meta.padding, ps)
-            }
         Task {
+            library.beginBenchmark()
+            defer { library.endBenchmark() }
+            // A normal launch intentionally leaves unassigned shaders cold.
+            // Join pending compiles only for an explicit all-effects benchmark.
+            library.requestAll()
+            for effect in library.effects where !effect.isReady && effect.isSelectable {
+                _ = await withCheckedContinuation { continuation in
+                    library.whenReady(effect) { continuation.resume(returning: $0) }
+                }
+            }
+            let items: [(id: String, name: String, duration: Double, padding: CGFloat?, pipeline: MTLRenderPipelineState, params: SIMD4<Float>)] =
+                library.effects.compactMap { e in
+                    guard let ps = e.pipeline else { return nil }
+                    return (e.id, e.meta.displayName, e.meta.duration, e.meta.padding, ps, EffectParameters.values(for: e))
+                }
             let results: [(id: String, name: String, ms: Double)] = await Task.detached(priority: .userInitiated) {
                 guard let snap = Images.demoWindow(size: CGSize(width: 720, height: 460), scale: 2),
                       let tex = Renderer.shared.makeTexture(from: snap) else { return [] }
@@ -452,6 +405,7 @@ struct DiagnosticsPane: View {
                     let cw = Int(min(2560, 1440 + pad * 2)), ch = Int(min(1600, 920 + pad * 2))
                     guard let off = OffscreenRenderer(width: cw, height: ch) else { continue }
                     var u = ExitUniforms()
+                    u.params = item.params
                     u.size = SIMD2(Float(cw), Float(ch))
                     u.win = SIMD4(Float(cw - 1440) / 2, Float(ch - 920) / 2, 1440, 920)
                     u.cursor = SIMD2(u.win.x + 30, u.win.y + 30)
@@ -467,6 +421,27 @@ struct DiagnosticsPane: View {
             }.value
             benchResults = results
             benchRunning = false
+            refreshID &+= 1
+        }
+    }
+}
+
+private extension ActivityEntry.Source {
+    var label: String {
+        switch self {
+        case .snapshot: T("Snapshot", "实景")
+        case .effectOnly: T("Effect only", "纯特效")
+        case .placeholder: T("Stand-in", "占位卡片")
+        case .lightweight: T("Lightweight", "轻量")
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .snapshot: .green
+        case .effectOnly: Studio.accent
+        case .placeholder: .orange
+        case .lightweight: Studio.accent
         }
     }
 }

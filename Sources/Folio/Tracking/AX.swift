@@ -26,10 +26,38 @@ enum AX {
     }
 
     static func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] {
-        guard let v = copy(el, attr), let arr = v as? [AnyObject] else { return [] }
-        return arr.compactMap { obj in
-            CFGetTypeID(obj) == AXUIElementGetTypeID() ? (obj as! AXUIElement) : nil
+        // Keep valid siblings when another app transiently returns a mixed list.
+        decodeElements(copy(el, attr), strict: false) ?? []
+    }
+
+    /// Distinguish a temporary IPC failure from an authoritative empty list.
+    static func checkedElements(_ el: AXUIElement, _ attr: String) -> [AXUIElement]? {
+        decodeElements(copy(el, attr), strict: true)
+    }
+
+    static func decodeElements(_ value: CFTypeRef?, strict: Bool) -> [AXUIElement]? {
+        guard let values = value as? [AnyObject] else { return nil }
+        var result: [AXUIElement] = []
+        for item in values {
+            guard CFGetTypeID(item) == AXUIElementGetTypeID() else {
+                if strict { return nil }
+                continue
+            }
+            result.append(item as! AXUIElement)
         }
+        return result
+    }
+
+    static func roleStatus(_ el: AXUIElement) -> AXError {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &value)
+    }
+
+    /// Called only on the AX worker, never on the input thread. Avoid walking
+    /// the entire window hierarchy in apps with thousands of accessible nodes.
+    static func hasMultipleTabs(_ el: AXUIElement) -> Bool {
+        var count = 0
+        return AXUIElementGetAttributeValueCount(el, kAXTabsAttribute as CFString, &count) == .success && count > 1
     }
 
     static func frame(_ el: AXUIElement) -> CGRect? {

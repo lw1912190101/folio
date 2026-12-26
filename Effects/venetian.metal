@@ -6,6 +6,7 @@
 // @duration 0.66
 // @padding 24
 // @events close, quit, minimize
+// @param slats 6 3..15 1 Slats|叶片数量
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -15,7 +16,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float2 uv = toWindowUV(u, p);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return float4(0.0);
 
-    const float N = 6.0;
+    float N = clamp(round(u.params.x), 3.0, 15.0);
     float slot = uv.y * N;
     float idx = floor(slot);
     float fy = fract(slot) - 0.5;   // [-0.5, 0.5] within slat

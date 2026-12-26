@@ -6,6 +6,7 @@
 // @duration 0.70
 // @padding 88
 // @events close, quit, minimize
+// @param keyWidth 54 32..90 1 Key width|琴键宽度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -14,7 +15,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     float2 uv = toWindowUV(u, p);
     if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0) return float4(0.0);
-    float n = clamp(round(u.win.z / (54.0 * u.scale)), 5.0, 24.0);
+    float n = clamp(round(u.win.z / (u.params.x * u.scale)), 5.0, 24.0);
     float key = floor(uv.x * n);
     float order = key / (n - 1.0);
     if (u.seed < 0.5) order = 1.0 - order;

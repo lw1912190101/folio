@@ -13,9 +13,26 @@ enum Intent {
     }
 }
 
+/// Session-only, including timeout releases. Never retain key codes or app names.
+struct ShortcutLatency {
+    private var samples: [Double] = []
+
+    mutating func record(milliseconds: Double) {
+        if samples.count == 100 { samples.removeFirst() }
+        samples.append(milliseconds)
+    }
+
+    var summary: (count: Int, p95Ms: Double?) {
+        guard !samples.isEmpty else { return (0, nil) }
+        let rank = (samples.count * 95 + 99) / 100
+        return (samples.count, samples.sorted()[rank - 1])
+    }
+}
+
 protocol EventInterceptorDelegate: AnyObject {
     /// Tap thread, must return immediately: should this shortcut be held while we snapshot?
-    func interceptorShouldHold(_ intent: Intent) -> Bool
+    func interceptorShouldHold(_ intent: Intent, explicitWindow: Bool) -> Bool
+    func interceptorNewInput()
     /// Tap thread: start the snapshot (asynchronously) and call `done` from any thread.
     func interceptorPrepare(_ intent: Intent, done: @escaping () -> Void)
     /// Tap thread: a left click happened (never held). Used to detect traffic-light buttons.
@@ -30,9 +47,9 @@ protocol EventInterceptorDelegate: AnyObject {
     func interceptorMouseUpReleased()
 }
 
-/// A session event tap that briefly holds ⌘W / ⌘Q / ⌘M (and the mouse-up on a close button)
+/// A session event tap that briefly holds eligible ⌘W / ⌘Q (and the mouse-up on a close button)
 /// so the window can be photographed in its true final state before it disappears.
-/// Only those shortcuts are ever looked at; every other event passes straight through.
+/// ⌘M is observed without holding it, so macOS can start minimizing immediately.
 final class EventInterceptor {
     weak var delegate: EventInterceptorDelegate?
 
@@ -43,12 +60,12 @@ final class EventInterceptor {
     private static let tag: Int64 = 0x4558_4954  // marks events we re-post
 
     private let lock = NSLock()
-    // Accessed strictly on `thread` (serialized with tap callbacks) except during `stop()`.
-    private var holding = false
-    private var held: [CGEvent] = []
-    private var holdStarted: CFAbsoluteTime = 0
-    private var generation = 0
-    private var onHoldReleased: (() -> Void)?
+    private lazy var input = InputHold(enqueue: thread.async, deliver: Self.repost)
+    private var latency = ShortcutLatency()
+    var shortcutLatency: (count: Int, p95Ms: Double?) {
+        let sample = lock.withLock { latency }
+        return sample.summary
+    }
 
     var isRunning: Bool {
         lock.withLock { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
@@ -58,7 +75,8 @@ final class EventInterceptor {
     func start() -> Bool {
         if lock.withLock({ tap != nil }) { return true }
         if !threadStarted { thread.startAndWait(); threadStarted = true }
-        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp]
+        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp,
+                                    .rightMouseDown, .otherMouseDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
         guard let createdTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                                  eventsOfInterest: mask, callback: tapCallback,
@@ -89,7 +107,7 @@ final class EventInterceptor {
         CGEvent.tapEnable(tap: t, enable: false)
         thread.async { [weak self, thread] in
             CFRunLoopRemoveSource(thread.runLoop, src, .commonModes)
-            self?.releaseAllOnTapThread()
+            self?.input.flush()
         }
         CFMachPortInvalidate(t)
     }
@@ -115,28 +133,22 @@ final class EventInterceptor {
     fileprivate func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         let pass = Unmanaged.passUnretained(event)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            input.flush()
             let currentTap = lock.withLock { tap }
             if let currentTap { CGEvent.tapEnable(tap: currentTap, enable: true) }
             return pass
         }
         if event.getIntegerValueField(.eventSourceUserData) == Self.tag { return pass }
 
-        // While something is held, queue everything after it on the tap thread so ordering is strictly preserved.
-        if holding {
-            if CFAbsoluteTimeGetCurrent() - holdStarted > 0.35 {
-                releaseAllOnTapThread()
-                return pass
-            }
-            if let copy = event.copy() {
-                held.append(copy)
-                return nil
-            }
-            // Copy failed: flush queued events first and pass this event through rather than swallowing input.
-            releaseAllOnTapThread()
-            return pass
+        let newInput = type == .keyDown || type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+        if input.active {
+            let reposted = input.flush(followedBy: event)
+            if newInput { delegate?.interceptorNewInput() }
+            return reposted ? nil : pass
         }
 
         guard let delegate else { return pass }
+        if newInput { delegate.interceptorNewInput() }
         switch type {
         case .keyDown:
             guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return pass }
@@ -149,9 +161,11 @@ final class EventInterceptor {
             case "m": intent = flags.contains(.maskShift) ? nil : .minimize   // M
             default: intent = nil
             }
-            guard let intent, delegate.interceptorShouldHold(intent) else { return pass }
-            let timeout = intent == .quitApp ? 0.20 : 0.14
-            let heldOK = hold(event, timeout: timeout, onRelease: { [weak delegate] in
+            guard let intent, delegate.interceptorShouldHold(intent, explicitWindow: flags.contains(.maskShift)) else { return pass }
+            let timing = CaptureTiming.current
+            let timeout = timing.inputTimeout(intent == .quitApp ? .quit : .close)
+            let heldOK = input.begin(event, timeout: timeout, onRelease: { [weak self, weak delegate] ms in
+                self?.recordHold(ms)
                 delegate?.interceptorDidRelease(intent)
             }) { done in
                 delegate.interceptorPrepare(intent, done: done)
@@ -164,7 +178,7 @@ final class EventInterceptor {
 
         case .leftMouseUp:
             if delegate.interceptorShouldHoldMouseUp(at: event.location) {
-                let heldOK = hold(event, timeout: 0.14, onRelease: { [weak delegate] in
+                let heldOK = input.begin(event, timeout: CaptureTiming.current.inputTimeout(.mouseUp), onRelease: { [weak delegate] _ in
                     delegate?.interceptorMouseUpReleased()
                 }) { done in
                     delegate.interceptorPrepareMouseUp(done: done)
@@ -178,42 +192,11 @@ final class EventInterceptor {
         }
     }
 
-    /// Holds `event` on the tap thread. Returns `false` if `event.copy()` fails so the caller passes it through.
-    private func hold(_ event: CGEvent, timeout: Double, onRelease: @escaping () -> Void, work: (@escaping () -> Void) -> Void) -> Bool {
-        guard let copy = event.copy() else { return false }
-        holding = true
-        held = [copy]
-        onHoldReleased = onRelease
-        holdStarted = CFAbsoluteTimeGetCurrent()
-        generation &+= 1
-        let gen = generation
-
-        // Route completion back to the tap thread so releasing & reposting never interleaves with live callbacks.
-        let release: () -> Void = { [weak self] in
-            self?.thread.async { self?.releaseOnTapThread(generation: gen) }
-        }
-        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + timeout, execute: release)
-        work(release)
-        return true
+    private func recordHold(_ milliseconds: Double) {
+        lock.withLock { latency.record(milliseconds: milliseconds) }
     }
 
-    private func releaseOnTapThread(generation gen: Int) {
-        guard holding, generation == gen else { return }
-        releaseAllOnTapThread()
-    }
-
-    private func releaseAllOnTapThread() {
-        guard holding || !held.isEmpty else { return }
-        let events = held
-        let callback = onHoldReleased
-        held = []
-        onHoldReleased = nil
-        holding = false
-        repost(events)
-        callback?()
-    }
-
-    private func repost(_ events: [CGEvent]) {
+    private static func repost(_ events: [CGEvent]) {
         for e in events {
             e.setIntegerValueField(.eventSourceUserData, value: Self.tag)
             e.post(tap: .cgSessionEventTap)

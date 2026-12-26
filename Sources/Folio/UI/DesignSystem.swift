@@ -16,14 +16,21 @@ enum Studio {
         })
     }
 
-    static let paper = adaptive(0xFAF9F4, 0x161D1D)
+    static let paper = adaptive(0xFAF9F4, 0x172523)
     static let rail = adaptive(0xE7ECE4, 0x101717)
-    static let panel = adaptive(0xFFFEFA, 0x202827)
-    static let ink = adaptive(0x163C36, 0xEFF3E7)
-    static let accent = adaptive(0x126054, 0x77D7BA)
+    static let panel = adaptive(0xFFFEFB, 0x1C302D)
+    static let ink = adaptive(0x173F3C, 0xF6F4E9)
+    static let accent = adaptive(0x174F47, 0xA3DFC8)
+    static let onAccent = adaptive(0xFFFDF4, 0x103932)
+    static let wash = adaptive(0xE4EEE7, 0x284940)
+    static let muted = adaptive(0x60756E, 0xADC2BA)
     static let selection = adaptive(0x184E44, 0x245B50)
-    static let hairline = Color.primary.opacity(0.105)
-    static let heading = Font.system(size: 25, weight: .semibold, design: .serif)
+    static let hairline = adaptive(0xDCE2DA, 0x364A46)
+    static var heading: Font { serif(25) }
+
+    static func serif(_ size: CGFloat) -> Font {
+        .custom(Lang.isChinese ? "Songti SC" : "Georgia", fixedSize: size).weight(.bold)
+    }
 
     static let thumbBackdrop = LinearGradient(
         colors: [Color(red: 0.08, green: 0.25, blue: 0.24), Color(red: 0.13, green: 0.19, blue: 0.24)],

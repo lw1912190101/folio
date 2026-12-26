@@ -6,6 +6,9 @@
 // @duration 0.95
 // @padding 120
 // @events open
+// @param stars 44 12..72 1 Star count|星星数量
+// @param intensity 1 0.3..2 0.05 Brightness|星光亮度
+// @param saturation 1 0..2 0.05 Color saturation|色彩饱和度
 
 // Point on the window's rectangle outline for s in [0, 1), plus its outward normal.
 float2 sparkle_outline(float s, float2 c, float2 hs, thread float2& normal) {
@@ -66,8 +69,8 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float alpha = 0.0;
 
     // Stars are uniformly distributed along the perimeter and stay within ~115 pt of their anchor;
-    // test only the nearby wrapped perimeter indices instead of all 44 stars per pixel.
-    const int N = 44;
+    // test only the nearby wrapped perimeter indices instead of all stars per pixel.
+    int N = clamp(int(round(u.params.x)), 12, 72);
     float perim = 2.0 * (u.win.z + u.win.w);
     float sHere = sparkle_perimeter_s(p, c, hs);
     int centerIdx = int(floor(sHere * float(N)));
@@ -98,7 +101,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
         float tw = sin(PI * lt);
         tw *= tw;
         tw *= 0.7 + 0.3 * sin(u.time * 40.0 * (0.5 + h1) + fi);
-        float I = sparkle_star(d, size) * tw;
+        float I = sparkle_star(d, size) * tw * u.params.y;
         light += (h3 > 0.5 ? accentSoft : gold) * I;
         alpha += I;
     }
@@ -112,6 +115,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     light += accentSoft * (ring + edge);
     alpha += (ring + edge) * 0.5;
 
+    if (u.params.z != 1.0) light = max(float3(0.0), mix(float3(luminance(light)), light, u.params.z));
     // Mostly additive light; a little alpha keeps it visible on white windows.
     return float4(light, clamp(alpha * 0.5, 0.0, 0.9));
 }

@@ -6,6 +6,7 @@
 // @duration 0.66
 // @padding 72
 // @events close, quit, minimize
+// @param distance 1 0.25..1.75 0.05 Separation|分离距离
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -24,7 +25,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float2 b1 = tilt * float2( 0.8660254 * flip, -0.5); // Coral facet
     float2 b2 = tilt * float2( 0.0,               1.0); // Gold facet
 
-    float disp = 46.0 * s * E;
+    float disp = 46.0 * s * E * u.params.x;
     float2 shift0 = b0 * disp;
     float2 shift1 = b1 * disp;
     float2 shift2 = b2 * disp;

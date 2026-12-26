@@ -6,6 +6,7 @@
 // @duration 1.35
 // @padding 40
 // @events close, quit, minimize
+// @param glyphSize 1 0.65..2.5 0.05 Glyph size|字符大小
 
 // 5x7 bitmaps, one row per entry, bit 4 = leftmost pixel. Ordered by ink density.
 constant uchar ascii_font[10][7] = {
@@ -41,7 +42,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     if (orig.a <= 0.0) return float4(0.0);
 
     float S = u.scale;
-    float gp = 1.45 * S;                                  // glyph pixel size
+    float gp = 1.45 * S * u.params.x;                                  // glyph pixel size
     float2 cs = float2(6.0, 9.0) * gp;                    // cell size
     float2 g = (p - u.win.xy) / cs;
     float2 cell = floor(g);

@@ -2,10 +2,15 @@
 // @name.zh 彩纸礼花
 // @author Folio
 // @description Colorful paper and sequins lift from across the window, tumble and drift down.
-// @description.zh 窗口淡去，缤纷彩纸与亮片从各处跃起，翻转飘落。
+// @description.zh 缤纷彩纸与亮片从窗口原位跃起，翻转飘落。
 // @duration 1.4
 // @padding 280
 // @events close, quit, minimize
+// @exit independent
+// @param particles 168 63..210 21 Paper pieces|彩纸数量
+// @param gravity 1 0.35..1.65 0.05 Gravity|重力
+// @param saturation 1 0..1.6 0.05 Color saturation|色彩饱和度
+// @param wind 0 -1..1 0.05 Wind · left to right|风向与风力（左 → 右）
 
 constant float3 confetti_colors[8] = {
     float3(1.00, 0.30, 0.38), float3(1.00, 0.78, 0.18), float3(0.28, 0.84, 0.46),
@@ -14,7 +19,7 @@ constant float3 confetti_colors[8] = {
 };
 
 // One confetti piece at offset d from its center. Returns premultiplied color.
-float4 confetti_piece(float2 d, float Tp, float3 r, int ci) {
+float4 confetti_piece(float2 d, float Tp, float3 r, int ci, float saturation) {
     float size = mix(6.0, 11.5, r.x);
     if (dot(d, d) > size * size * 1.3) return float4(0.0);
     d = rot(-(r.y * TAU + (r.z - 0.5) * 24.0 * Tp)) * d;
@@ -29,6 +34,7 @@ float4 confetti_piece(float2 d, float Tp, float3 r, int ci) {
     }
     if (cov <= 0.0) return float4(0.0);
     float3 col = confetti_colors[ci & 7];
+    if (saturation != 1.0) col = saturate(mix(float3(luminance(col)), col, saturation));
     col *= flip > 0.0 ? 0.78 + 0.22 * flip : 0.58 + 0.22 * -flip;   // two-tone paper
     float af = abs(flip);
     float af2 = af * af;
@@ -40,30 +46,27 @@ float4 confetti_piece(float2 d, float Tp, float3 r, int ci) {
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
-    if (t <= 0.0) return sampleWindow(tex, u, p);
     if (t >= 1.0) return float4(0.0);
-
-    // Fade in place. Only the paper moves, with no change in window scale or tint.
     float4 col = float4(0.0);
-    if (t < 0.18) col = sampleWindow(tex, u, p) * (1.0 - smoothstep(0.0, 0.18, t));
-    if (t <= 0.035) return col;
 
-    // Use the effect clock so changing playback speed preserves the trajectories.
-    float age = (t - 0.035) * 1.4;
+    // Paper is already visible on the first presentation. The effect clock
+    // keeps every trajectory identical when the user changes playback speed.
+    float age = t * 1.4;
     float lift = 1.0 - exp(-3.4 * age);
-    float fall = 425.0 * (age - lift / 3.4);
+    float fall = 425.0 * (age - lift / 3.4) * u.params.y;
     float flutter = 16.0 * smoothstep(0.06, 0.55, age);
-    float opacity = smoothstep(0.035, 0.12, t) * canvasEdgeFade(u, p, 42.0 * u.scale);
+    float opacity = (0.72 + 0.28 * smoothstep(0.0, 0.055, t)) * canvasEdgeFade(u, p, 42.0 * u.scale);
 
-    // Three moving grids, each carrying 8 x 7 pieces. Invert the common motion
+    // Three moving grids, each carrying up to 10 x 7 pieces. Invert the common motion
     // first, then visit only cells within the remaining jitter and paper radius.
-    const int cols = 8, rows = 7;
+    int cols = clamp(int(round(u.params.x / 21.0)), 3, 10);
+    const int rows = 7;
     const float radius = 13.5;
     float2 cell = windowSize(u) / (u.scale * float2(cols, rows));
     float2 local = (p - u.win.xy) / u.scale;
     float2 jitter = float2(65.0, 72.0) * lift;
     float2 reach = jitter + float2(flutter, 0.0) + radius;
-    float wind = (u.seed - 0.5) * 52.0;
+    float wind = (u.seed - 0.5) * 52.0 + u.params.w * 130.0;
     for (int layer = 0; layer < 3; ++layer) {
         float2 velocity = float2(wind + (float(layer) - 1.0) * 109.0, -142.0 - 48.0 * float(layer));
         float2 q = local - velocity * lift - float2(0.0, fall);
@@ -82,7 +85,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
                 d.x -= sin(age * mix(5.0, 10.0, r.z) + r.x * TAU) * flutter;
                 if (abs(d.x) > radius) continue;
                 float life = 1.0 - smoothstep(0.51 + 0.30 * r.y, 1.0, t);
-                col = over(confetti_piece(d, age, r, i) * (opacity * life), col);
+                col = over(confetti_piece(d, age, r, i, u.params.z) * (opacity * life), col);
             }
         }
     }

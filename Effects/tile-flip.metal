@@ -6,6 +6,7 @@
 // @duration 0.72
 // @padding 16
 // @events close, quit, minimize
+// @param gap 1 0..3 0.1 Tile gap|瓷砖间距
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -31,7 +32,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float sT = sin(theta);
     float projW = 0.5 * abs(cT);
     // Tiny tile grout inset grows cleanly as each tile starts turning.
-    float inset = 0.03 * smoothstep(0.0, 0.14, lt);
+    float inset = 0.03 * u.params.x * smoothstep(0.0, 0.14, lt);
     float halfW = max(projW - inset * abs(cT), 0.0);
     float halfH = 0.5 - inset;
 

@@ -6,6 +6,7 @@
 // @duration 0.88
 // @padding 120
 // @events open
+// @param radius 1 0.45..1.3 0.05 Ripple radius|涟漪半径
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -18,13 +19,13 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     // Primary expanding ring.
     float t1 = easeOutCubic(remap01(t, 0.0, 0.82));
     float env1 = remap01(t, 0.0, 0.08) * (1.0 - remap01(t, 0.18, 0.84));
-    float d1 = abs(sd - t1 * 76.0 * s);
+    float d1 = abs(sd - t1 * 76.0 * s * u.params.x);
     float ring1 = (exp(-d1 / (2.0 * s)) * 0.95 + exp(-d1 / (12.0 * s)) * 0.35) * env1;
 
     // Secondary delayed ring.
     float t2 = easeOutCubic(remap01(t, 0.14, 0.96));
     float env2 = remap01(t, 0.14, 0.24) * (1.0 - remap01(t, 0.35, 0.98));
-    float d2 = abs(sd - t2 * 64.0 * s);
+    float d2 = abs(sd - t2 * 64.0 * s * u.params.x);
     float ring2 = (exp(-d2 / (1.8 * s)) * 0.72 + exp(-d2 / (10.0 * s)) * 0.25) * env2;
 
     // Gentle crisp perimeter touch.

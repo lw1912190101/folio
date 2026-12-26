@@ -6,6 +6,7 @@
 // @duration 0.95
 // @padding 230
 // @events close, quit, minimize
+// @param size 11 9..25 1 Block size|像素块大小
 
 // Every block moves along the same direction D (only its speed differs), so the block
 // covering a pixel can be found by walking the block grid backwards along -D (DDA).
@@ -16,7 +17,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     if (t >= 1.0) return float4(0.0);
 
     float S = u.scale;
-    float B = 11.0 * S;                                   // block size in pixels
+    float B = u.params.x * S;                                   // block size in pixels
     float2 grid = ceil(u.win.zw / B);
 
     // Drift: upward, tilted a little by the seed.

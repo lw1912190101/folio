@@ -6,6 +6,7 @@
 // @duration 1.15
 // @padding 200
 // @events close, quit, minimize
+// @param twist 1 0..2 0.05 Spiral twist|旋转幅度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -38,7 +39,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
         if (rs <= R + 2.0 * S) {
             float tq = easeInQuad(t);
             float rn = r * (1.0 + pull) / R;
-            float twist = spin * (1.0 * tq + 15.0 * tq * exp(-rn * 3.2));
+            float twist = u.params.x * spin * (1.0 * tq + 15.0 * tq * exp(-rn * 3.2));
             float2 src = c + (rot(twist) * dir) * rs;
             col = sampleWindow(tex, u, src);
             float heat = remap01(pullT, 0.15, 0.8) * exp(-r / (0.5 * R));
@@ -63,7 +64,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
         float band = exp(-dBand * dBand);
         float ringTerm = 0.0;
         if (band > 0.004) {
-            float2 nd = rot(u.time * 5.0 * spin) * dir;
+            float2 nd = rot((t * 1.15) * 5.0 * spin) * dir;
             float streak = 0.45 + 0.55 * fbm(nd * 2.6 + float2(r / max(Rh, 1.0) * 1.7, u.seed * 9.0), 3);
             float dop = 0.6 + 0.4 * dot(dir, rot(spin * 1.2) * float2(1.0, 0.0));
             ringTerm = band * streak * dop * 1.7;

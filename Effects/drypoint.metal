@@ -6,6 +6,7 @@
 // @duration 0.65
 // @padding 16
 // @events close, quit, minimize
+// @param spacing 13 8..28 1 Groove spacing|刻线间距
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -35,7 +36,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
         float s = u.scale;
         float2 locPt = (p - u.win.xy) / s;
         float hatchCoord = locPt.x + 0.35 * locPt.y;
-        float x = (fract(hatchCoord / 13.0) - 0.5) * 13.0;
+        float x = (fract(hatchCoord / u.params.x) - 0.5) * u.params.x;
 
         // Ivory etched needle groove + one-sided dark copperplate ink burr offset by +2.3 pt.
         float stroke = 1.0 - smoothstep(1.2, 1.7, abs(x));

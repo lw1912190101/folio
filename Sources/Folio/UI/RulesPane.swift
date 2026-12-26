@@ -6,12 +6,15 @@ import UniformTypeIdentifiers
 struct RulesPane: View {
     @ObservedObject private var settings = Settings.shared
     @ObservedObject private var library = EffectLibrary.shared
+    @ObservedObject private var modes = PerformanceModes.shared
     @State private var dropExcludedTargeted = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 Text(SettingsTab.rules.title).font(Studio.heading).foregroundStyle(Studio.ink)
+                SceneSettingsView()
+                performanceRules
                 captureSection
                 conditionsSection
                 perAppSection
@@ -19,6 +22,47 @@ struct RulesPane: View {
             }
             .padding(.horizontal, 28)
             .padding(.vertical, 18)
+        }
+    }
+
+    private var performanceRules: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            StudioSectionHeader(T("App performance", "按 App 设置性能模式"), subtitle:
+                T("Applies while the app is in front. Pauses, battery scenes and system limits still apply.",
+                  "应用在前台时生效。暂停、电池节能场景和系统保护优先。仅在本机保存。")) {
+                Menu(T("Add App", "添加 App")) {
+                    Button(T("Choose…", "选择应用…")) {
+                        chooseApp { id in
+                            if modes.rules[id] == nil { modes.set(settings.performanceMode, for: id) }
+                        }
+                    }
+                    Divider()
+                    ForEach(availableApps(excluding: Set(modes.rules.keys)), id: \.self) { id in
+                        Button(appName(id)) { modes.set(settings.performanceMode, for: id) }
+                    }
+                }.fixedSize().controlSize(.small)
+            }
+            if !modes.rules.isEmpty {
+                StudioCard(padding: 12) {
+                    VStack(spacing: 12) {
+                        ForEach(modes.rules.keys.sorted(), id: \.self) { id in
+                            HStack {
+                                AppIconView(bundleID: id, size: 22)
+                                Text(appName(id)).font(.callout.weight(.medium)).lineLimit(1).help(id)
+                                Spacer(minLength: 6)
+                                Picker(appName(id), selection: Binding(
+                                    get: { modes.rules[id] ?? settings.performanceMode },
+                                    set: { modes.set($0, for: id) })) {
+                                        ForEach(PerformanceMode.allCases) { mode in Text(mode.title).tag(mode) }
+                                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 280)
+                                Button { modes.set(nil, for: id) } label: {
+                                    Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                                }.buttonStyle(.borderless).help(T("Use default", "恢复默认"))
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -36,21 +80,75 @@ struct RulesPane: View {
                     StudioToggleRow(
                         symbol: "bolt.shield.fill",
                         title: T("Precise last frame", "捕捉最后一帧"),
-                        detail: T("Briefly holds ⌘W, ⌘Q, ⌘M and close-button clicks to capture the exact frame. Rapid tab closes are skipped automatically.",
-                                  "关闭、退出或最小化前，短暂停留以捕捉画面。连续关闭标签页时自动跳过。"),
+                        detail: T("Briefly holds ⌘W, ⌘Q or a close-button click for capture. ⌘M always goes through immediately.",
+                                  "短暂拦截 ⌘W、⌘Q 或关闭按钮点击，捕捉窗口消失前的画面。⌘M 始终直接放行。"),
                         isOn: $settings.preciseCapture
                     )
+                    Divider().opacity(0.5)
+                    passThroughRow
                     Divider().opacity(0.5)
                     StudioToggleRow(
                         symbol: "arrow.triangle.2.circlepath",
                         title: T("Keep the front window's picture fresh", "定期刷新当前窗口"),
-                        detail: T("Re-captures the focused window every few seconds so windows closed programmatically also animate from a recent frame.",
-                                  "每隔几秒刷新一次当前窗口快照，让程序自行关闭的窗口也能使用最新画面。"),
+                        detail: T("Refreshes the focused window while active. Idle or video scenes can skip captures.",
+                                  "活动时刷新当前窗口快照，静止或播放视频时减少截图。"),
                         isOn: $settings.refreshFocused
                     )
                 }
             }
         }
+    }
+
+    private var passThroughRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Studio.accent)
+                    .frame(width: 23)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(T("Pass ⌘W through immediately", "直接放行 ⌘W"))
+                        .font(.system(size: 13, weight: .medium))
+                    Text(T("Add tabbed apps Folio doesn’t detect. The close button, ⇧⌘W and ⌘Q are unaffected.",
+                           "添加未被自动识别的多标签 App。关闭按钮、⇧⌘W 和 ⌘Q 不受影响。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                Menu(T("Add App", "添加 App")) {
+                    Button(T("Choose App…", "选择 App…")) {
+                        chooseApp { settings.passThroughApps.insert($0) }
+                    }
+                    Section(T("Running Apps", "运行中的 App")) {
+                        ForEach(availableApps(excluding: settings.passThroughApps), id: \.self) { id in
+                            Button(appName(id)) { settings.passThroughApps.insert(id) }
+                        }
+                    }
+                }
+                .controlSize(.small).fixedSize()
+            }
+            if !settings.passThroughApps.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 8) {
+                    ForEach(settings.passThroughApps.sorted(), id: \.self) { id in
+                        let name = appName(id)
+                        HStack(spacing: 6) {
+                            AppIconView(bundleID: id, size: 18)
+                            Text(name).font(.callout).lineLimit(1).help(id)
+                            Spacer(minLength: 0)
+                            Button {
+                                settings.passThroughApps.remove(id)
+                            } label: {
+                                Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(T("Remove \(name) from ⌘W exceptions", "从 ⌘W 例外中移除\(name)"))
+                        }
+                    }
+                }
+                .padding(.leading, 35)
+            }
+        }
+        .padding(.vertical, 3)
     }
 
     // MARK: Smart Conditions
@@ -116,8 +214,8 @@ struct RulesPane: View {
         VStack(alignment: .leading, spacing: 12) {
             StudioSectionHeader(
                 T("Per-App Custom Effects", "按 App 定制专属特效"),
-                subtitle: T("Assign a dedicated close / quit / minimize effect for specific apps.",
-                            "为特定应用（如终端、访达、浏览器）指定专属退场动效。")
+                subtitle: T("Choose an effect per event, or inherit the current Overview setting.",
+                            "单独设置每个事件，也可以继承总览中的当前设置。")
             ) {
                 HStack(spacing: 8) {
                     Menu(T("Add Running App", "添加运行中 App")) {
@@ -142,51 +240,79 @@ struct RulesPane: View {
                     .padding(6)
                 } else {
                     let sortedKeys = settings.appOverrides.keys.sorted { appName($0).localizedCompare(appName($1)) == .orderedAscending }
-                    let readyClose = library.readyEffects(for: .close)
-                    VStack(spacing: 8) {
+                    LazyVStack(spacing: 12) {
                         ForEach(sortedKeys, id: \.self) { bundleID in
-                            let currentOverride = settings.appOverrides[bundleID] ?? .random
-                            HStack(spacing: 10) {
-                                AppIconView(bundleID: bundleID, size: 24)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(appName(bundleID)).font(.system(size: 13, weight: .medium))
-                                    Text(bundleID).font(.caption2).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Picker("", selection: overrideBinding(for: bundleID)) {
-                                    Text(T("Off", "关闭")).tag(Assignment.off)
-                                    Text(T("Shuffle", "随机")).tag(Assignment.random)
-                                    Divider()
-                                    ForEach(readyClose) { e in
-                                        Text(e.meta.displayName).tag(Assignment.effect(e.id))
-                                    }
-                                    if case .effect(let id) = currentOverride, !readyClose.contains(where: { $0.id == id }) {
-                                        Text(id).tag(Assignment.effect(id))
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(width: 155)
-
-                                Button {
-                                    if let e = ExitEngine.shared.chooseEffect(for: .close, bundleID: bundleID) {
-                                        ExitEngine.shared.preview(e, event: .close)
-                                    }
-                                } label: { Image(systemName: "play.circle") }
-                                .buttonStyle(.borderless)
-                                .disabled(currentOverride == .off)
-                                .help(T("Preview effect", "试播此特效"))
-
-                                Button(role: .destructive) {
-                                    settings.appOverrides.removeValue(forKey: bundleID)
-                                } label: { Image(systemName: "minus.circle.fill").foregroundStyle(.secondary) }
-                                .buttonStyle(.borderless)
-                            }
-                            .padding(.horizontal, 6).padding(.vertical, 4)
+                            appRule(for: bundleID)
                             if bundleID != sortedKeys.last { Divider().opacity(0.45) }
                         }
                     }
                 }
             }
+        }
+    }
+
+    private func appRule(for bundleID: String) -> some View {
+        let name = appName(bundleID)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                AppIconView(bundleID: bundleID, size: 24)
+                Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                if bundleID != name {
+                    Text(bundleID).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button(role: .destructive) {
+                    settings.appOverrides.removeValue(forKey: bundleID)
+                } label: { Image(systemName: "minus.circle.fill").foregroundStyle(.secondary) }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(T("Remove rules for \(name)", "移除 \(name) 的规则"))
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 22)], spacing: 8) {
+                ForEach([WindowEvent.open, .close, .quit, .minimize]) { event in
+                    eventRule(event, for: bundleID)
+                }
+            }
+        }
+        .padding(.horizontal, 6).padding(.vertical, 4)
+    }
+
+    private func eventRule(_ event: WindowEvent, for bundleID: String) -> some View {
+        let current = settings.appOverrides[bundleID]?[event]
+        let fallback = settings.assignment(for: event)
+        let title = AssignmentPreview(fallback, for: event).title
+        let preview = AssignmentPreview(current ?? fallback, for: event)
+        let shuffle = AssignmentPreview(.random, for: event)
+        let effects = library.selectableEffects(for: event)
+        let binding = Binding<Assignment?>(
+            get: { settings.appOverrides[bundleID]?[event] },
+            set: { settings.appOverrides[bundleID]?[event] = $0 }
+        )
+        return HStack(spacing: 6) {
+            Text(event.title)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: Lang.isChinese ? 58 : 84, alignment: .leading)
+            Picker(event.title, selection: binding) {
+                Text(T("Default · \(title)", "继承 · \(title)")).tag(Assignment?.none)
+                Text(T("Off", "关闭动效")).tag(Assignment?.some(.off))
+                Text(shuffle.title).tag(Assignment?.some(.random))
+                Divider()
+                ForEach(effects) { effect in
+                    Text(effect.meta.displayName).tag(Assignment?.some(.effect(effect.id)))
+                }
+                if case .effect(let id) = current, !effects.contains(where: { $0.id == id }) {
+                    Text(id).tag(Assignment?.some(.effect(id)))
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(maxWidth: .infinity)
+            .help(preview.canPlay ? preview.title : preview.subtitle)
+            Button {
+                preview.play(event, bundleID: bundleID, library: library, settings: settings)
+            } label: { Image(systemName: "play.circle") }
+            .buttonStyle(.borderless)
+            .disabled(!preview.canPlay)
+            .help(preview.canPlay ? T("Preview", "试播") + " · " + event.title : preview.subtitle)
         }
     }
 
@@ -250,13 +376,6 @@ struct RulesPane: View {
 
     // MARK: Helpers
 
-    private func overrideBinding(for bundleID: String) -> Binding<Assignment> {
-        Binding(
-            get: { settings.appOverrides[bundleID] ?? .random },
-            set: { settings.appOverrides[bundleID] = $0 }
-        )
-    }
-
     private func availableApps(excluding current: Set<String>) -> [String] {
         var seen = Set<String>()
         return NSWorkspace.shared.runningApplications
@@ -272,8 +391,7 @@ struct RulesPane: View {
 
     private func addOverride(_ b: String) {
         if settings.appOverrides[b] == nil {
-            let first = library.readyEffects(for: .close).first.map { Assignment.effect($0.id) } ?? .random
-            settings.appOverrides[b] = first
+            settings.appOverrides[b] = AppRule()
         }
     }
 

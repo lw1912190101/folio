@@ -9,11 +9,12 @@ import SwiftUI
 ///   Folio --validate [--budget 8]          seamless start, clean end, and frame-time checks
 ///   Folio --snapshot-ui dir [--tab id] [--appearance dark|light] [--size WxH]
 ///   Folio --check-update [--as-version X.Y.Z]
+///   Folio --stress-windows 1000          hidden AppKit windows and offscreen GPU work
 ///   Folio --version
 /// Add `--effects-dir DIR` to read custom effects from DIR instead of Application Support.
 enum DevTools {
     static let commands = ["--check", "--render-sheet", "--bench", "--render-frames", "--render-sequence",
-                           "--validate", "--snapshot-ui", "--check-update", "--version"]
+                           "--validate", "--stress-windows", "--snapshot-ui", "--check-update", "--version"]
 
     static func run(_ args: [String]) -> Int32? {
         guard let cmd = args.first(where: { commands.contains($0) }) else { return nil }
@@ -63,6 +64,9 @@ enum DevTools {
         let event = value("--event").flatMap(WindowEvent.init(key:))
 
         switch cmd {
+        case "--stress-windows":
+            guard let count = value(cmd).flatMap(Int.init) else { return 2 }
+            return MainActor.assumeIsolated { WindowStress.run(count: count, effects: effects) }
         case "--check":
             var failed = 0
             for e in effects {
@@ -130,6 +134,7 @@ enum DevTools {
             guard let off = OffscreenRenderer(width: Int(canvas.width), height: Int(canvas.height)) else { return 1 }
 
             var u = ExitUniforms()
+            u.params = EffectParameters.resolve(meta)
             u.size = SIMD2(Float(canvas.width), Float(canvas.height))
             u.win = SIMD4(Float(win.minX - canvas.minX), Float(win.minY - canvas.minY), Float(win.width), Float(win.height))
             if let c = nums("--cursor", ","), c.count == 2 {
@@ -178,6 +183,7 @@ enum DevTools {
                 let nav = SettingsNavigation()
                 nav.tab = tab
                 let host = NSHostingView(rootView: SettingsView().environmentObject(nav))
+                host.sizingOptions = []
                 let w = NSWindow(contentRect: CGRect(x: -3000, y: -3000, width: width, height: height),
                                  styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
                 if let forcedAppearance {
@@ -231,6 +237,7 @@ enum DevTools {
                     continue
                 }
                 var u = ExitUniforms()
+                u.params = EffectParameters.resolve(e.meta)
                 u.size = SIMD2(Float(cw), Float(ch))
                 u.win = SIMD4(Float((CGFloat(cw) - win.width) / 2), Float((CGFloat(ch) - win.height) / 2), Float(win.width), Float(win.height))
                 u.cursor = SIMD2(u.win.x + 30, u.win.y + 30)
@@ -274,6 +281,7 @@ enum DevTools {
         guard let off = OffscreenRenderer(width: cw, height: ch) else { return [] }
 
         var u = ExitUniforms()
+        u.params = EffectParameters.resolve(e.meta)
         u.size = SIMD2(Float(cw), Float(ch))
         u.win = SIMD4(Float((winOrigin.x - canvasPt.minX) * scale), Float((winOrigin.y - canvasPt.minY) * scale),
                       Float(winPt.width * scale), Float(winPt.height * scale))

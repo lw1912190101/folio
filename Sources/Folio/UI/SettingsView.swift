@@ -2,23 +2,32 @@ import AppKit
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case overview, effects, rules, diagnostics
+    case overview, effects, journal, general, rules, profiles, diagnostics
     var id: String { rawValue }
+
+    static let primary: [Self] = [.overview, .effects, .journal]
+    static let preferences: [Self] = [.general, .rules, .profiles, .diagnostics]
 
     var title: String {
         switch self {
-        case .overview: T("Overview", "总览")
+        case .overview: T("Window Motion", "窗口动效")
         case .effects: T("Effects", "特效库")
-        case .rules: T("Rules", "规则与场景")
-        case .diagnostics: T("System", "权限与诊断")
+        case .journal: T("Close History", "关窗记录")
+        case .general: T("Preferences", "偏好设置")
+        case .rules: T("Rules & Scenes", "规则与场景")
+        case .profiles: T("Profiles & Sync", "方案与同步")
+        case .diagnostics: T("Permissions & Diagnostics", "权限与诊断")
         }
     }
 
     var symbol: String {
         switch self {
-        case .overview: "square.grid.2x2"
+        case .overview: "macwindow"
         case .effects: "sparkles"
+        case .journal: "clock.arrow.circlepath"
+        case .general: "gearshape"
         case .rules: "slider.horizontal.3"
+        case .profiles: "bookmark"
         case .diagnostics: "checkmark.shield"
         }
     }
@@ -26,171 +35,159 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
 final class SettingsNavigation: ObservableObject {
     @Published var tab: SettingsTab = .overview
+    @Published var libraryEvent: WindowEvent = .close
+    @Published var libraryEffectID: String?
+    @Published var autoplay = false
+
+    @MainActor func select(_ destination: SettingsTab) {
+        guard destination != tab, ShaderEditingGuard.shared.canProceed() else { return }
+        if destination == .effects { libraryEffectID = Settings.shared.assignment(for: libraryEvent).effectID }
+        tab = destination
+    }
 }
 
 struct SettingsView: View {
     @EnvironmentObject var nav: SettingsNavigation
     @ObservedObject private var settings = Settings.shared
-    @ObservedObject private var library = EffectLibrary.shared
-    @ObservedObject private var updater = UpdateChecker.shared
-
-    private var needsAttention: Bool {
-        !AX.isTrusted() || !SnapshotService.hasPermission
-    }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Studio.hairline.frame(width: 0.6).ignoresSafeArea()
-            detail
+        GeometryReader { proxy in
+            VStack(spacing: 0) {
+                StudioHeader(height: proxy.size.height < 666 ? 59 : 75)
+                detail.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .background(Studio.paper.ignoresSafeArea())
         .tint(Studio.accent)
         .id(settings.language)
     }
 
-    // MARK: Sidebar
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 28) {
-            brandHeader
-                .padding(.top, 19)
-                .padding(.horizontal, 20)
-
-            VStack(spacing: 4) {
-                ForEach(SettingsTab.allCases) { tab in
-                    SidebarNavButton(
-                        tab: tab,
-                        selected: nav.tab == tab,
-                        badge: tab == .effects ? "\(library.effects.count)"
-                             : (tab == .diagnostics && updater.hasUpdate ? T("New", "新版本") : nil),
-                        badgeTint: tab == .diagnostics && updater.hasUpdate ? Studio.coral : nil,
-                        alertDot: tab == .diagnostics && needsAttention
-                    ) {
-                        withAnimation(.easeOut(duration: 0.14)) { nav.tab = tab }
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-
-            Spacer()
-
-            sidebarFooter
-                .padding(.horizontal, 12)
-                .padding(.bottom, 14)
+    @ViewBuilder private var detail: some View {
+        switch nav.tab {
+        case .overview: OverviewPane()
+        case .effects: EffectsPane()
+        case .journal: StudioJournalPane()
+        case .general: StudioPreferencesPane()
+        case .rules: RulesPane()
+        case .profiles: ProfilesPane()
+        case .diagnostics: DiagnosticsPane()
         }
-        .frame(width: 188)
-        .background(Studio.rail.ignoresSafeArea())
-    }
-
-    private var brandHeader: some View {
-        HStack(spacing: 10) {
-            FolioEmblemView(size: 34, active: settings.isEffectivelyEnabled)
-            Text("Folio")
-                .font(.system(size: 29, weight: .semibold, design: .serif))
-                .tracking(-1)
-                .foregroundStyle(Studio.ink)
-        }
-    }
-
-    private var sidebarFooter: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("\(settings.playCount)")
-                    .font(.system(size: 26, weight: .medium, design: .serif))
-                    .foregroundStyle(Studio.ink)
-                Text(T("Windows animated", "已播放的窗口动效"))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Divider()
-            Button {
-                withAnimation(.easeOut(duration: 0.14)) { nav.tab = .diagnostics }
-                updater.checkForUpdates()
-            } label: {
-                HStack(spacing: 4) {
-                    if updater.isChecking {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: updater.hasUpdate ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(updater.hasUpdate ? Studio.coral : .secondary)
-                    }
-                    Text(updater.isChecking ? T("Checking updates…", "正在检查更新…")
-                         : updater.availableRelease.map { T("Update v\($0.version)", "发现新版本 v\($0.version)") }
-                         ?? T("Check for updates", "检查更新"))
-                        .font(.system(size: 11, weight: .medium)).lineLimit(1).minimumScaleFactor(0.86)
-                        .foregroundStyle(updater.hasUpdate ? Studio.coral : .secondary)
-                    Spacer(minLength: 0)
-                    if !updater.isChecking && !updater.hasUpdate {
-                        Text(AppVersion.current ?? "")
-                            .font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(updater.isChecking)
-        }
-        .padding(.horizontal, 8)
-        .padding(.bottom, 6)
-    }
-
-    // MARK: Detail
-
-    private var detail: some View {
-        Group {
-            switch nav.tab {
-            case .overview: OverviewPane()
-            case .effects: EffectsPane()
-            case .rules: RulesPane()
-            case .diagnostics: DiagnosticsPane()
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-private struct SidebarNavButton: View {
-    let tab: SettingsTab
-    let selected: Bool
-    let badge: String?
-    var badgeTint: Color? = nil
-    let alertDot: Bool
-    let action: () -> Void
-    @State private var hovering = false
+private struct StudioHeader: View {
+    let height: CGFloat
+    @EnvironmentObject private var nav: SettingsNavigation
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var settings = Settings.shared
+    @ObservedObject private var updater = UpdateChecker.shared
+    @State private var hovered: SettingsTab?
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: tab.symbol)
-                    .font(.system(size: 15, weight: .medium))
-                    .frame(width: 20)
-                Text(tab.title)
-                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                Spacer()
+        GeometryReader { proxy in
+            let compact = proxy.size.width < 930
+            HStack(spacing: compact ? 13 : 19) {
+                Button { nav.select(.overview) } label: {
+                    HStack(spacing: 10) {
+                        FolioEmblemView(size: compact ? 32 : 36, active: settings.isEffectivelyEnabled)
+                        Text("Folio")
+                            .font(.custom("Georgia", fixedSize: compact ? 27 : 31).weight(.bold))
+                            .tracking(-1.5)
+                            .foregroundStyle(Studio.ink)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(SettingsTab.overview.title)
+                .padding(.trailing, compact ? 5 : (Lang.isChinese ? 47 : 25))
+                HStack(spacing: compact ? 17 : 25) {
+                    ForEach(SettingsTab.primary) { tab in
+                        let active = nav.tab == tab
+                        Button { nav.select(tab) } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: tab.symbol)
+                                    .font(.system(size: 15, weight: .regular))
+                                Text(tab.title).font(.system(size: compact ? 13 : 14, weight: .medium))
+                            }
+                            .foregroundStyle(active || hovered == tab ? Studio.accent : Studio.muted)
+                            .padding(.horizontal, 2)
+                            .frame(maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                            .overlay(alignment: .bottom) {
+                                if active { Capsule().fill(Studio.accent).frame(height: 3) }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                        .onHover { if $0 { hovered = tab } else if hovered == tab { hovered = nil } }
+                    }
+                }
+                .lineLimit(1)
+                Spacer(minLength: 0)
+                preferences
+                let dark = scheme == .dark
+                Button { settings.appearance = dark ? .light : .dark } label: {
+                    Image(systemName: dark ? "sun.max" : "moon")
+                        .font(.system(size: 16))
+                        .foregroundStyle(Studio.ink)
+                        .frame(width: 34, height: 34)
+                        .background(Studio.panel, in: Circle())
+                        .overlay(Circle().strokeBorder(Studio.hairline))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(dark ? T("Use light appearance", "切换到浅色") : T("Use dark appearance", "切换到深色"))
+                .help(dark ? T("Use light appearance", "切换到浅色") : T("Use dark appearance", "切换到深色"))
+            }
+            .padding(.horizontal, compact ? 24 : 31)
+            .frame(height: height)
+        }
+        .frame(height: height)
+        .background(alignment: .bottom) { Studio.hairline.frame(height: 1) }
+    }
 
-                if alertDot {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 7, height: 7)
-                } else if let badge {
-                    Text(badge)
-                        .font(.system(size: 11, weight: badgeTint == nil ? .medium : .semibold).monospacedDigit())
-                        .foregroundStyle(selected ? Color.white.opacity(0.85) : (badgeTint ?? .secondary))
-                        .padding(.horizontal, 6).padding(.vertical, 1)
+    private var preferences: some View {
+        Menu {
+            ForEach(SettingsTab.preferences) { tab in
+                Button { nav.select(tab) } label: {
+                    Label(tab.title, systemImage: nav.tab == tab ? "checkmark" : tab.symbol)
                 }
             }
-            .foregroundStyle(selected ? Color.white : Studio.ink.opacity(0.84))
-            .padding(.horizontal, 11)
-            .frame(height: 38)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(selected ? Studio.selection : (hovering ? Color.primary.opacity(0.045) : .clear))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            Divider()
+            if let until = settings.pausedUntil, until > Date() {
+                Button(T("Resume effects", "恢复动效")) { settings.resumeFromPause() }
+            } else if settings.enabled {
+                Menu(T("Pause effects", "暂停动效")) {
+                    Button(T("15 minutes", "15 分钟")) { settings.pause(for: 900) }
+                    Button(T("1 hour", "1 小时")) { settings.pause(for: 3600) }
+                    Button(T("3 hours", "3 小时")) { settings.pause(for: 10800) }
+                }
+            }
+            Button(T("Follow system appearance", "外观跟随系统")) { settings.appearance = .system }
+                .disabled(settings.appearance == .system)
+            Divider()
+            Button(updater.upcomingVersion.map { T("Update to v\($0)…", "更新到 v\($0)…") }
+                   ?? T("Check for Updates…", "检查更新…")) {
+                nav.select(.diagnostics)
+                if nav.tab == .diagnostics { updater.checkForUpdates() }
+            }.disabled(updater.isChecking)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "gearshape").font(.system(size: 16))
+                if Lang.isChinese { Text("设置").font(.system(size: 12)) }
+            }
+            .foregroundStyle(SettingsTab.preferences.contains(nav.tab) ? Studio.accent : Studio.muted)
+            .padding(.vertical, 8)
+            .overlay(alignment: .topTrailing) {
+                if updater.hasUpdate || !AX.isTrusted() || !SnapshotService.hasPermission {
+                    Circle().fill(updater.hasUpdate ? Studio.coral : .orange)
+                        .frame(width: 7, height: 7).offset(x: 4, y: 4)
+                }
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .onHover { hovering = $0 }
+        .fixedSize()
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help(T("Settings, diagnostics and updates", "设置、诊断与更新"))
+        .accessibilityLabel(T("Settings, diagnostics and updates", "设置、诊断与更新"))
     }
 }

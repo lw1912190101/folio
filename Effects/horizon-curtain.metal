@@ -6,6 +6,7 @@
 // @duration 0.58
 // @padding 12
 // @events open
+// @param width 1 0.4..2 0.05 Light band width|光幕宽度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -23,7 +24,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float bandPos = mix(0.04, 0.54, E);
     float bandHalf = 0.068;
 
-    float dy = yAbs - bandPos;
+    float dy = (yAbs - bandPos) / u.params.x;
     if (abs(dy) > bandHalf * 2.2) return float4(0.0);
 
     float winMask = 1.0 - smoothstep(-0.75 * s, 0.75 * s, winSD);

@@ -35,9 +35,12 @@ struct Exit {
     float  seed;         // random 0..1, different on every play
     float  scale;        // pixels per point (2 on Retina). Multiply sizes by it.
     int    event;        // EVENT_CLOSE / EVENT_OPEN / EVENT_MINIMIZE / EVENT_QUIT
-    int    hasSnapshot;  // 1 = real window image, 0 = stand-in card
+    int    hasSnapshot;  // 1 = real window or demo, 0 = stand-in or particle-only variant
     float  corner;       // window corner radius in pixels
     float  shadow;       // internal: 1 = fade out a stand-in for the real window's shadow
+    float  tileScale;    // internal: display pixel to shared canvas pixel scale
+    float2 tileOrigin;   // internal: display origin in the shared canvas
+    float4 params;       // up to four @param values in header order
 };
 
 constexpr sampler exitSampler(coord::normalized, address::clamp_to_zero, filter::linear, mip_filter::linear);
@@ -163,6 +166,37 @@ inline float4 over(float4 top, float4 bottom) { return top + bottom * (1.0 - top
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex);
 
+// Shared exit for a texture-dependent effect when no photo may be used.
+// Each current carries sparse grains from a narrow band around the former
+// outline. No pixels from the window or the effect body enter this path.
+inline float4 folio_edge_grains(float2 p, constant Exit& u) {
+    float t = u.progress;
+    if (t >= 1.0) return float4(0.0);
+    float2 q = (p - u.win.xy) / u.scale;
+    float2 hs = 0.5 * u.win.zw / u.scale;
+    float radius = u.corner / u.scale;
+    float lift = easeOutQuad(t);
+    float wind = (u.seed - 0.5) * 72.0;
+    float4 result = float4(0.0);
+    for (int i = 0; i < 3; ++i) {
+        float n = float(i);
+        float2 origin = q - float2(wind + (n - 1.0) * 29.0, -36.0 - 28.0 * n) * lift;
+        origin.x += t * 9.0 * sin(origin.y * 0.048 + n + t * 7.0);
+        if (abs(sdRoundBox(origin - hs, hs, radius)) > 20.0) continue;
+        float2 cell = floor(origin / 12.0);
+        float3 r = hash32(cell + 43.0 * n + u.seed * 31.0);
+        float2 anchor = (cell + 0.27 + r.xy * 0.46) * 12.0;
+        float d = abs(sdRoundBox(anchor - hs, hs, radius));
+        if (d > 9.0 || r.z < 0.12) continue;
+        float size = (1.05 + 1.5 * r.x) * (1.0 - 0.55 * t);
+        float a = (1.0 - smoothstep(size - 0.6, size + 0.6, length(origin - anchor)))
+                * (1.0 - smoothstep(0.18 + 0.44 * r.y, 1.0, t));
+        float3 color = mix(u.accent.rgb, float3(0.98, 0.98, 1.0), 0.22 + r.z * 0.78);
+        result = over(premul(color, a), result);
+    }
+    return result * canvasEdgeFade(u, p, 15.0 * u.scale);
+}
+
 struct ExitVOut { float4 position [[position]]; };
 
 vertex ExitVOut exit_vertex(uint vid [[vertex_id]]) {
@@ -174,8 +208,10 @@ vertex ExitVOut exit_vertex(uint vid [[vertex_id]]) {
 
 fragment float4 exit_fragment(ExitVOut in [[stage_in]],
                               constant Exit& u [[buffer(0)]],
+                              constant float& visibility [[buffer(1)]],
                               texture2d<float> tex [[texture(0)]]) {
-    float2 p = in.position.xy;
+    float2 p = in.position.xy * u.tileScale + u.tileOrigin;
+    if (u.hasSnapshot < 0) return folio_edge_grains(p, u);
     float4 c = effect(p, u, tex);
     if (u.shadow > 0.0) {
         // The real window had a shadow that vanished with it; let a stand-in dissolve quickly.
@@ -188,5 +224,5 @@ fragment float4 exit_fragment(ExitVOut in [[stage_in]],
             c = over(c, float4(0.0, 0.0, 0.0, a));
         }
     }
-    return clamp(c, 0.0, 1.0);
+    return clamp(c, 0.0, 1.0) * visibility;
 }

@@ -2,7 +2,7 @@ import AppKit
 import Metal
 import simd
 
-/// Mirrors `struct Exit` in prelude.metal. Field order matters (96 bytes with padding).
+/// Mirrors `struct Exit` in prelude.metal. Field order matters (112 bytes).
 struct ExitUniforms {
     var win: SIMD4<Float> = .zero
     var accent: SIMD4<Float> = SIMD4(0.35, 0.55, 1.0, 1)
@@ -17,9 +17,21 @@ struct ExitUniforms {
     var hasSnapshot: Int32 = 1
     var corner: Float = 20
     var shadow: Float = 0
-    private var pad0: Float = 0
-    private var pad1: Float = 0
-    private var pad2: Float = 0
+    var tileScale: Float = 1
+    var tileOrigin: SIMD2<Float> = .zero
+    var params: SIMD4<Float> = SIMD4(1, 1, 1, 0)
+
+    // Negative values are reserved by the renderer. Only the reviewed built-ins
+    // have an independent exit body. An editor copy with the same ID must take
+    // the shared particle path when playback explicitly disallows a snapshot.
+    static let edgeGrains: Int32 = -1
+    static let independentBody: Int32 = -2
+
+    mutating func useLightweightExit(for effect: Effect) {
+        guard event != Int32(WindowEvent.open.rawValue) else { return }
+        hasSnapshot = effect.exitStyle == .surface ? Self.edgeGrains : Self.independentBody
+        shadow = 0
+    }
 }
 
 /// Shared Metal state and texture helpers.
@@ -28,18 +40,33 @@ final class Renderer {
 
     let device: MTLDevice
     let queue: MTLCommandQueue
+    /// Mixed shaders still declare a texture argument in their independent
+    /// mode. Bind one transparent pixel instead of any real or preview pixels.
+    let transparentTexture: MTLTexture?
 
     private init() {
         device = EffectLibrary.shared.device
         guard let q = device.makeCommandQueue() else { fatalError("Cannot create Metal command queue") }
         queue = q
-        precondition(MemoryLayout<ExitUniforms>.stride == 96, "ExitUniforms layout mismatch")
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1,
+                                                            mipmapped: false)
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        transparentTexture = device.makeTexture(descriptor: desc)
+        var clear: UInt32 = 0
+        transparentTexture?.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
+                                    withBytes: &clear, bytesPerRow: 4)
+        precondition(MemoryLayout<ExitUniforms>.stride == 112, "ExitUniforms layout mismatch")
     }
 
-    /// Uploads a CGImage as a premultiplied BGRA texture with mipmaps (top row = uv.y 0).
-    /// Takes a zero-redraw fast path when the image is already 32-bit BGRA premultiplied sRGB
-    /// (as returned by ScreenCaptureKit and Images.*), cutting capture latency during held keys.
+    /// Convenience for callers drawing known sRGB preview and test images.
     func makeTexture(from image: CGImage) -> MTLTexture? {
+        uploadTexture(from: image)?.texture
+    }
+
+    /// Uploads premultiplied BGRA with mipmaps (top row = uv.y 0). The returned color space
+    /// describes the uploaded bytes, which can differ from the source after a redraw.
+    func uploadTexture(from image: CGImage) -> (texture: MTLTexture, colorSpace: CGColorSpace)? {
         let w = image.width, h = image.height
         guard w > 0, h > 0 else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: true)
@@ -55,21 +82,21 @@ final class Renderer {
             && image.byteOrderInfo == .order32Little
             && compatibleCS
 
-        var uploaded = false
-        if isBGRA32, let cfData = image.dataProvider?.data, let ptr = CFDataGetBytePtr(cfData) {
-            let bpr = image.bytesPerRow
-            if bpr >= w * 4 && CFDataGetLength(cfData) >= bpr * h {
-                tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: ptr, bytesPerRow: bpr)
-                uploaded = true
+        let colorSpace: CGColorSpace
+        if isBGRA32, let sourceSpace = image.colorSpace,
+           let cfData = image.dataProvider?.data, let ptr = CFDataGetBytePtr(cfData),
+           image.bytesPerRow >= w * 4, CFDataGetLength(cfData) >= image.bytesPerRow * h {
+            colorSpace = sourceSpace
+            withExtendedLifetime(cfData) {
+                tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: ptr, bytesPerRow: image.bytesPerRow)
             }
-        }
-
-        if !uploaded {
+        } else {
+            colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
             let bytesPerRow = w * 4
             var data = [UInt8](repeating: 0, count: bytesPerRow * h)
             let ok: Bool = data.withUnsafeMutableBytes { buf in
                 guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8,
-                                          bytesPerRow: bytesPerRow, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bytesPerRow: bytesPerRow, space: colorSpace,
                                           bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
                 else { return false }
                 ctx.interpolationQuality = .high
@@ -85,21 +112,27 @@ final class Renderer {
             blit.endEncoding()
             cb.commit()
         }
-        return tex
+        return (tex, colorSpace)
     }
 
     /// Encodes one effect frame into the given pass. Returns `false` if encoder creation failed.
     @discardableResult
     func encode(_ pipeline: MTLRenderPipelineState, uniforms: ExitUniforms, texture: MTLTexture?,
-                pass: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) -> Bool {
+                pass: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer,
+                opacity: Float = 1) -> Bool {
+        guard let binding = (uniforms.hasSnapshot < 0 ? nil : texture) ?? transparentTexture else { return false }
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         pass.colorAttachments[0].storeAction = .store
         guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
         var u = uniforms
+        if u.hasSnapshot == ExitUniforms.independentBody { u.hasSnapshot = 0 }
+        if uniforms.hasSnapshot < 0 || texture == nil { u.shadow = 0 }
+        var visibility = opacity
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&u, length: MemoryLayout<ExitUniforms>.stride, index: 0)
-        enc.setFragmentTexture(texture, index: 0)
+        enc.setFragmentBytes(&visibility, length: MemoryLayout<Float>.stride, index: 1)
+        enc.setFragmentTexture(binding, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
         return true
@@ -123,12 +156,16 @@ final class OffscreenRenderer {
     }
 
     /// Renders one frame and returns raw premultiplied BGRA bytes.
-    func renderBytes(_ pipeline: MTLRenderPipelineState, uniforms: ExitUniforms, texture: MTLTexture?) -> [UInt8]? {
+    func renderBytes(_ pipeline: MTLRenderPipelineState, uniforms: ExitUniforms, texture: MTLTexture?,
+                     opacity: Float = 1,
+                     watch: ((MTLCommandBuffer) -> Void)? = nil) -> [UInt8]? {
         let r = Renderer.shared
         guard let cb = r.queue.makeCommandBuffer() else { return nil }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
-        r.encode(pipeline, uniforms: uniforms, texture: texture, pass: pass, commandBuffer: cb)
+        guard r.encode(pipeline, uniforms: uniforms, texture: texture, pass: pass,
+                       commandBuffer: cb, opacity: opacity) else { return nil }
+        watch?(cb)
         cb.commit()
         cb.waitUntilCompleted()
         if let err = cb.error {
@@ -142,8 +179,9 @@ final class OffscreenRenderer {
     }
 
     /// Renders one frame and returns it as a CGImage (premultiplied, sRGB).
-    func render(_ pipeline: MTLRenderPipelineState, uniforms: ExitUniforms, texture: MTLTexture?) -> CGImage? {
-        guard let data = renderBytes(pipeline, uniforms: uniforms, texture: texture) else { return nil }
+    func render(_ pipeline: MTLRenderPipelineState, uniforms: ExitUniforms, texture: MTLTexture?,
+                watch: ((MTLCommandBuffer) -> Void)? = nil) -> CGImage? {
+        guard let data = renderBytes(pipeline, uniforms: uniforms, texture: texture, watch: watch) else { return nil }
         let bytesPerRow = width * 4
         guard let provider = CGDataProvider(data: Data(data) as CFData) else { return nil }
         return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,

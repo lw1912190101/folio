@@ -1,0 +1,17 @@
+name: Folio checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test, build and validate effects where Metal is available
+        run: scripts/test.sh

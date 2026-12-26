@@ -56,6 +56,20 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 | `@author` | 作者名 | 无 |
 | `@requires` | 能运行这个特效的最低 Folio 版本，比如 `1.0`；更老的版本会跳过它 | 无 |
 
+## 可调参数
+
+Folio 1.3 起，可在文件头声明最多四个滑块。在特效卡片上点滑块图标，拖动时预览当前画面，松手后重播并保存。恢复默认只会重置当前特效。
+
+```metal
+// @requires 1.3
+// @param intensity 1 0.2..2 0.05 Glow intensity|光晕强度
+// @param wind 0 -1..1 0.05 Wind|风向
+```
+
+每行依次写参数 ID、默认值和 `下限..上限`。步长和显示名称可省略，默认步长为区间的百分之一。提供名称时，先写步长，英文名和中文名用 `|` 隔开。默认值必须在范围内，数值范围限于 −1,000,000 至 1,000,000，步数最多 10,000。重复 ID 和无效声明会被忽略。
+
+按有效声明顺序读取 `u.params[0]` 至 `u.params[3]`。例如 `float glow = u.params.x * sin(PI * u.progress);` 读取上例的亮度。设置按文件名和参数 ID 保存，命令行渲染及校验使用文件头默认值。已有无参数特效无需修改。
+
 ## Uniform 参数：`constant Exit& u`
 
 | 字段 | 类型 | 含义 |
@@ -71,6 +85,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 | `u.event` | int | `EVENT_CLOSE`、`EVENT_QUIT`、`EVENT_MINIMIZE` 或 `EVENT_OPEN` |
 | `u.hasSnapshot` | int | 1 表示真实的窗口画面，0 表示替代卡片 |
 | `u.corner` | float | 窗口圆角半径，单位像素 |
+| `u.params` | float4 | 按有效声明顺序排列的四个可调参数值，未使用的分量为零 |
 | `u.accent` | float4 | 用户的系统强调色 (rgb, 1) |
 
 ## Prelude 里的工具函数

@@ -6,6 +6,7 @@
 // @duration 0.68
 // @padding 30
 // @events open
+// @param radius 1 0.5..1.45 0.05 Dewdrop size|露珠大小
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -48,7 +49,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     // Smooth bead formation then gentle shrinking evaporation.
     float radiusScale = easeOutBack(remap01(lt, 0.0, 0.30)) * (1.0 - easeInQuad(remap01(lt, 0.52, 1.0)));
-    float R = baseR * clamp(radiusScale, 0.0, 1.15);
+    float R = baseR * clamp(radiusScale, 0.0, 1.15) * u.params.x;
     if (R < 0.6 * s) return float4(0.0);
 
     float2 d = loc - float2(dropX, dropY + 3.0 * s * easeInQuad(lt));

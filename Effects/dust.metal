@@ -6,6 +6,8 @@
 // @duration 1.35
 // @padding 260
 // @events close, quit, minimize
+// @exit hybrid
+// @param particleSize 1 0.65..2.5 0.05 Particle size|粒子大小
 
 // Particles belong to one of DUST_K "wind classes". Inside a class every particle shares a
 // direction and speed, and release time varies smoothly with position, so the source of a
@@ -24,13 +26,45 @@ inline float dust_release(float2 s, constant Exit& u, float ltr, float S) {
     return 0.04 + 0.40 * clamp(x, -0.2, 1.2) + 0.12 * n + 0.03 * clamp(uv.y, 0.0, 1.0);
 }
 
+// When the desktop is already exposed, scatter sparse flecks on independent
+// air currents. Inverse drift needs only one cell lookup per current.
+float4 dust_flecks(float2 p, constant Exit& u) {
+    float t = u.progress;
+    float2 size = windowSize(u) / u.scale;
+    float2 local = (p - u.win.xy) / u.scale;
+    float signX = fract(u.seed * 3.7) > 0.7 ? -1.0 : 1.0;
+    float pitch = 8.0 + 3.0 * u.params.x;
+    float4 color = float4(0.0);
+    for (int i = 0; i < 3; ++i) {
+        float n = float(i);
+        float2 wind = float2(signX * (95.0 + 46.0 * n), -138.0 + 40.0 * n);
+        float2 q = local - wind * (t * (0.4 + 0.6 * t));
+        q.y += 11.0 * t * sin(q.x / 59.0 + n + t * 7.0);
+        if (any(q < 0.0) || any(q >= size)) continue;
+        float2 cell = floor(q / pitch);
+        float3 r = hash32(cell + 17.3 * u.seed + 81.0 * n);
+        float2 center = (cell + 0.29 + 0.42 * r.xy) * pitch;
+        float x = center.x / size.x;
+        float age = t + 0.21 - 0.58 * (signX > 0.0 ? x : 1.0 - x) - 0.12 * r.z;
+        if (age <= 0.0 || age >= 0.53) continue;
+        float radius = (0.75 + 0.98 * r.y) * u.params.x * (1.0 - age);
+        float a = 1.0 - smoothstep(radius - 0.5, radius + 0.5, length(q - center));
+        if (a <= 0.0) continue;
+        a *= smoothstep(0.0, 0.065, age) * (1.0 - smoothstep(0.15, 0.53, age));
+        float3 tint = mix(float3(0.42, 0.37, 0.34), float3(1.0, 0.88, 0.72), r.x);
+        color = over(premul(tint, 0.95 * a), color);
+    }
+    return color * canvasEdgeFade(u, p, 24.0 * u.scale) * (1.0 - smoothstep(0.88, 1.0, t));
+}
+
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
-    if (t <= 0.0) return sampleWindow(tex, u, p);
     if (t >= 1.0) return float4(0.0);
+    if (!u.hasSnapshot) return dust_flecks(p, u);
+    if (t <= 0.0) return sampleWindow(tex, u, p);
 
     float S = u.scale;
-    float P = 2.5 * S;                                       // particle size
+    float P = 2.5 * S * u.params.x;                                       // particle size
     float ltr = fract(u.seed * 3.7) > 0.7 ? -1.0 : 1.0;      // sweep direction
     float2 baseDir = normalize(float2(ltr, -0.6));
     float L = min(170.0 + 0.2 * u.win.z / S, 320.0) * S;     // travel
@@ -54,7 +88,8 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float relP = clamp((t - max(relHere, 0.02)) * 4.0, 0.0, 1.0);
     if (relP > 0.0) {
         float2 tp = p / (38.0 * S);
-        float2 w = float2(noise(tp + float2(0.0, u.time * 1.3)), noise(tp + float2(5.2, 1.3 - u.time * 1.1))) - 0.5;
+        float motion = t * 1.35;
+        float2 w = float2(noise(tp + float2(0.0, motion * 1.3)), noise(tp + float2(5.2, 1.3 - motion * 1.1))) - 0.5;
         p += w * 32.0 * S * relP;
     }
 

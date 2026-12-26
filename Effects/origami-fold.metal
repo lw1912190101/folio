@@ -6,6 +6,7 @@
 // @duration 0.78
 // @padding 80
 // @events close, quit, minimize
+// @param intensity 1 0..2 0.05 Crease highlights|折痕高光
 
 static inline bool origamiInsideWin(float2 rel, float2 hs, float corner, float s) {
     return sdRoundBox(rel, hs, corner) <= 1.0 * s;
@@ -138,7 +139,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     // Crisp crease highlight along the active hinge (2.2 pt falloff).
     float creaseX = exp(-abs(q.x) / (2.2 * s)) * s1 * 0.24;
     float creaseY = exp(-abs(q.y) / (2.2 * s)) * s2 * 0.24;
-    col.rgb += float3(1.0, 0.96, 0.88) * (creaseX + creaseY) * col.a;
+    col.rgb += float3(1.0, 0.96, 0.88) * (creaseX + creaseY) * col.a * u.params.x;
 
     return col * fade * canvasEdgeFade(u, p, 14.0 * s);
 }

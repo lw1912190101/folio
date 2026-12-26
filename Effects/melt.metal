@@ -6,6 +6,7 @@
 // @duration 1.2
 // @padding 280
 // @events close, quit, minimize
+// @param gravity 1 0.3..1.8 0.05 Drip length|滴落长度
 
 // Drip profile at x (pixels). Returns (length 0..1, position across the drip -1..1).
 float2 melt_drips(float x, float cellW, float seed) {
@@ -53,7 +54,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float sagN = noise(float2(x / W.x * 3.0 + u.seed * 9.0, 0.5));
 
     float sag = (0.10 + 0.14 * sagN) * H * eSag;
-    float dripLen = drip.x * 1.15 * H * eDrip;
+    float dripLen = drip.x * 1.15 * H * eDrip * u.params.x;
 
     float yTop = top + sag * 0.3 + slide;
     float yBot = top + H + sag + dripLen + slide;

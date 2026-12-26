@@ -6,20 +6,20 @@
 // @duration 0.9
 // @padding 70
 // @events open
+// @param width 1 0.4..2 0.05 Sweep width|流光宽度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
     float s = u.scale;
     float2 W = windowSize(u);
     float sd = windowSDF(u, p);
-    float4 w = sampleWindow(tex, u, p);
-    float onWin = max(w.a, 1.0 - smoothstep(-1.0 * s, 0.5 * s, sd));
+    float onWin = 1.0 - smoothstep(-1.0 * s, 0.5 * s, sd);
 
     // Diagonal sweep.
     float2 n = normalize(float2(1.0, 0.6));
     float proj = dot(p - u.win.xy, n);
     float L = dot(W, n);
-    float bw = max(0.10 * L, 50.0 * s);
+    float bw = max(0.10 * L, 50.0 * s) * u.params.x;
     float pos = mix(-0.3 * L, 1.3 * L, easeInOutCubic(remap01(t, 0.04, 0.78)));
     float x = (proj - pos) / bw;
     float band = exp(-x * x) * 0.20 + exp(-x * x * 40.0) * 0.30;

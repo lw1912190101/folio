@@ -6,6 +6,7 @@
 // @duration 0.56
 // @padding 20
 // @events open
+// @param distance 1 0.25..2 0.05 Starting offset|初始错位
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -23,7 +24,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     // Two offset plate outlines snapping cleanly into registration.
     float snap = 1.0 - smoothstep(0.12, 0.78, t);
-    float2 delta = float2(8.0, 3.0) * s * snap;
+    float2 delta = float2(8.0, 3.0) * s * snap * u.params.x;
 
     float dCoral = abs(windowSDF(u, p - delta)) / s;
     float dTeal  = abs(windowSDF(u, p + delta)) / s;

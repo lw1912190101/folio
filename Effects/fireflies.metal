@@ -6,6 +6,8 @@
 // @duration 1.12
 // @padding 48
 // @events open
+// @param density 1 0.55..1.6 0.05 Firefly density|流萤密度
+// @param intensity 1 0.5..1.8 0.05 Glow intensity|亮光强度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -17,7 +19,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     if (q.y < -38.0 || q.y > travel + 38.0 || q.x < -32.0 || q.x > size.x + 32.0)
         return float4(0.0);
 
-    float count = clamp(round(size.x / 38.0), 3.0, 42.0);
+    float count = clamp(round(size.x / 38.0 * u.params.x), 3.0, 42.0);
     float pitch = size.x / count;
     float4 light = float4(0.0);
     // Two flights with independent timing. A 25 pt halo and 14 pt sway
@@ -37,7 +39,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
             float dist2 = dot(d, d);
             if (dist2 >= 625.0) continue;
             float pulse = 0.7 + 0.3 * cos(phase * 11.0 + r.y * TAU);
-            float glow = exp(-dist2 * 0.009) * pulse;
+            float glow = exp(-dist2 * 0.009) * pulse * u.params.y;
             float core = 1.0 - smoothstep(0.5, 1.7 + 1.6 * pulse, sqrt(dist2));
             float3 tint = mix(float3(0.32, 1.0, 0.79), float3(1.0, 0.72, 0.21), step(0.32, r.x));
             float life = smoothstep(0.0, 0.20, phase) * (1.0 - smoothstep(0.42, 1.0, phase));

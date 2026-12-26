@@ -1,16 +1,29 @@
 #!/bin/bash
-# Builds build/Folio.app.
-#   scripts/build-app.sh                 release build, signed with a Developer ID if one exists (else ad-hoc)
-#   SIGN_IDENTITY=- scripts/build-app.sh force ad-hoc signing
-#   BUNDLE_ID=com.me.folio scripts/...   custom bundle identifier
-#   UNIVERSAL=1 scripts/build-app.sh     universal binary (arm64 + x86_64)
-#   RELEASE=1 scripts/build-app.sh       universal binary + secure timestamp (when using Developer ID)
+# The Folio release identity is pinned by public certificate fingerprint.
+# For independent development, use a different Bundle ID (for example BUNDLE_ID=local.folio.dev).
+# UNIVERSAL=1 builds for both Apple silicon and Intel.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.2.0}"
+export VERSION="${VERSION:-$(cat VERSION)}"
 BUNDLE_ID="${BUNDLE_ID:-app.folio.mac}"
-BUILD="${BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+[[ "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Expected a three-part Folio version." >&2; exit 1; }
+BUILD="${BUILD:-$(awk -F. '{print $1*10000+$2*100+$3}' <<<"$VERSION")}"
+[[ "$BUILD" =~ ^[0-9]+$ && "$BUNDLE_ID" =~ ^[a-zA-Z0-9.-]+$ ]] || exit 1
+if [[ "$BUNDLE_ID" == app.folio.mac ]]; then
+  IDENTITY=$(cat SIGNING_CERT.sha1)
+  if [[ ! "$IDENTITY" =~ ^[0-9A-F]{40}$ || "${SIGN_IDENTITY:-$IDENTITY}" != "$IDENTITY" ]]; then
+    echo "Refusing to change the signing identity of app.folio.mac." >&2
+    exit 1
+  fi
+  # Self-signed leaf certificates do not appear with find-identity -v.
+  if ! security find-identity -p codesigning | awk -v id="$IDENTITY" '$2 == id { found=1 } END { exit !found }'; then
+    echo "Missing the original Folio signing identity. Restore it in Keychain Access on the signing Mac." >&2
+    exit 1
+  fi
+else
+  IDENTITY="${SIGN_IDENTITY:--}"
+fi
 APP=build/Folio.app
 
 ARGS=(-c release)
@@ -37,7 +50,12 @@ BIN="$(swift build "${ARGS[@]}" --show-bin-path)/Folio"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Effects"
 cp "$BIN" "$APP/Contents/MacOS/Folio"
-cp Effects/*.metal "$APP/Contents/Resources/Effects/"
+(cd Effects && printf '%s\n' *.metal | sed -e 's/\.metal$//' -e '/^prelude$/d' | LC_ALL=C sort | diff -u BundledEffects.txt -)
+cp Effects/BundledEffects.txt docs/ReleaseNotes.txt "$APP/Contents/Resources/"
+cp Effects/*.metal Effects/LegacySHA256.txt "$APP/Contents/Resources/Effects/"
+if ! scripts/precompile-effects.sh "$APP/Contents/Resources/Effects"; then
+  echo "Warning: some shaders could not be precompiled. Missing libraries will compile at runtime." >&2
+fi
 cp -R Artwork "$APP/Contents/Resources/"
 cp docs/EFFECTS.md "$APP/Contents/Resources/EFFECTS.md"
 
@@ -72,36 +90,18 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSScreenCaptureUsageDescription</key><string>Folio uses temporary in-memory window snapshots to animate closing windows.</string>
   <key>NSHumanReadableCopyright</key><string>MIT License</string>
 </dict>
 </plist>
 PLIST
 
-IDENTITY="${SIGN_IDENTITY:-}"
-if [[ -z "$IDENTITY" ]]; then
-  IDENTITY=$(security find-identity -v -p codesigning | grep -m1 "Developer ID Application" | sed -E 's/.*"(.*)"/\1/' || true)
-fi
-if [[ -z "$IDENTITY" ]]; then
-  IDENTITY=$(security find-identity -v -p codesigning | grep -m1 "Apple Development" | sed -E 's/.*"(.*)"/\1/' || true)
-fi
-if [[ -z "$IDENTITY" ]]; then
-  # Use stable local self-signed identity if present so macOS TCC permissions persist across rebuilds/updates.
-  IDENTITY=$(security find-identity -p codesigning "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null \
-    | grep -m1 '"Folio Local Signing"' | awk '{print $2}' || true)
-fi
-[[ -z "$IDENTITY" ]] && IDENTITY="-"
-
-TS="--timestamp=none"
-if [[ "${RELEASE:-0}" == 1 && "$IDENTITY" != "-" && ! "$IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
-  TS="--timestamp"
-fi
-if [[ "$IDENTITY" == "-" ]]; then
-  codesign --force --options runtime $TS --sign - "$APP"
-elif [[ "$IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
-  # Embed a stable Designated Requirement tied to Bundle ID + leaf cert hash (not CDHash) so TCC permissions survive updates.
-  REQ="=designated => identifier \"${BUNDLE_ID}\" and certificate leaf = H\"${IDENTITY}\""
-  codesign --force --options runtime $TS --requirements "$REQ" --sign "$IDENTITY" "$APP"
+if [[ "$BUNDLE_ID" == app.folio.mac ]]; then
+  req="identifier \"$BUNDLE_ID\" and certificate leaf = H\"$IDENTITY\""
+  codesign --force --options runtime --timestamp=none --requirements "=designated => $req" --sign "$IDENTITY" "$APP"
+  codesign --verify --strict --deep --all-architectures -R "=$req" "$APP"
 else
-  codesign --force --options runtime $TS --sign "$IDENTITY" "$APP"
+  codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$APP"
+  codesign --verify --strict --deep --all-architectures "$APP"
 fi
-echo "built $APP (signed: $IDENTITY)"
+echo "Built $APP (signed: $IDENTITY)"

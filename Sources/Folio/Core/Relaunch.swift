@@ -14,7 +14,7 @@ enum Relaunch {
         }
     }
 
-    private static func spawnDetached(_ argv: [String]) throws {
+    static func spawnDetached(_ argv: [String]) throws {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }

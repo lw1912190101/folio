@@ -3,66 +3,66 @@ import Metal
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum EffectFilter: String, CaseIterable, Identifiable {
-    case all, exit, open, custom
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .all: T("All", "全部")
-        case .exit: T("Closing", "退场")
-        case .open: T("Opening", "登场")
-        case .custom: T("Custom", "自定义")
-        }
-    }
-}
-
 struct EffectsPane: View {
     @ObservedObject var library = EffectLibrary.shared
     @ObservedObject var settings = Settings.shared
 
+    @EnvironmentObject private var nav: SettingsNavigation
+    @StateObject private var artwork = StudioArtwork()
     @State private var search = ""
     @State private var filter: EffectFilter = .all
     @State private var editingEffect: Effect?
     @State private var isDropTargeted = false
+    @State private var draftIDs: [String] = []
+    @State private var discardID: String?
 
-    private let columns = [GridItem(.adaptive(minimum: 178, maximum: 290), spacing: 15)]
-
-    private var filteredEffects: [Effect] {
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return library.effects.filter { e in
-            switch filter {
-            case .all: break
-            case .exit: if e.meta.events == [.open] { return false }
-            case .open: if !e.meta.events.contains(.open) { return false }
-            case .custom: if e.origin == .builtIn { return false }
-            }
-            guard !q.isEmpty else { return true }
-            let hay = [e.id, e.meta.name, e.meta.nameZh ?? "", e.meta.description ?? "",
-                       e.meta.descriptionZh ?? "", e.meta.author ?? ""]
-                .joined(separator: " ").lowercased()
-            return hay.contains(q)
-        }
-    }
+    private let columns = [GridItem(.adaptive(minimum: 192, maximum: 258), spacing: 18)]
 
     var body: some View {
-        let visibleEffects = filteredEffects
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                toolbar(count: visibleEffects.count)
-                if visibleEffects.isEmpty {
-                    emptyState
-                } else {
-                    LazyVGrid(columns: columns, spacing: 16) {
-                        ForEach(visibleEffects) { effect in
-                            EffectCard(effect: effect) { target in
-                                editingEffect = target
+        let query = LibraryQuery(search, filter: filter, favorites: settings.favoriteEffects)
+        let visibleEffects = query.gallery(library.effects)
+        VStack(alignment: .leading, spacing: 16) {
+            toolbar(count: visibleEffects.count)
+                .padding(.horizontal, 32)
+                .padding(.top, 23)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if !draftIDs.isEmpty { recoveryBar }
+                        if !library.effects.isEmpty && library.effects.allSatisfy({ settings.shuffleExcluded.contains($0.id) }) {
+                            HStack {
+                                Label(T("Effects set to shuffle won't play until you add a choice.",
+                                        "随机池为空，设为随机的事件暂时不播放。"), systemImage: "shuffle")
+                                Spacer()
+                                Button(T("Include All", "全部加入")) { settings.shuffleExcluded.removeAll() }
+                                    .controlSize(.small)
+                            }
+                            .font(.callout).foregroundStyle(Studio.accent)
+                        }
+                        if visibleEffects.isEmpty { emptyState }
+                        else {
+                            LazyVGrid(columns: columns, spacing: 24) {
+                                ForEach(visibleEffects) { effect in
+                                    EffectCard(effect: effect, cover: artwork.covers[StudioArtwork.style(for: effect.id)],
+                                               target: query.target(for: effect.meta.events, preferred: nav.libraryEvent)) {
+                                        editingEffect = $0
+                                    }
+                                    .id(effect.id)
+                                }
                             }
                         }
                     }
+                    .padding(.horizontal, 32)
+                    .padding(.top, 2)
+                    .padding(.bottom, 28)
                 }
+                .onAppear {
+                    guard let id = nav.libraryEffectID else { return }
+                    DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
+                }
+                .onChange(of: search) { if let first = visibleEffects.first { proxy.scrollTo(first.id, anchor: .top) } }
+                .onChange(of: filter) { if let first = visibleEffects.first { proxy.scrollTo(first.id, anchor: .top) } }
             }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 18)
         }
         .overlay {
             if isDropTargeted {
@@ -82,84 +82,128 @@ struct EffectsPane: View {
                     .allowsHitTesting(false)
             }
         }
+        .onAppear { refreshDrafts() }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
         }
-        .sheet(item: $editingEffect) { effect in
+        .sheet(item: $editingEffect, onDismiss: refreshDrafts) { effect in
             ShaderEditorSheet(effect: effect)
+        }
+        .confirmationDialog(T("Discard this recovery draft?", "放弃这份恢复草稿？"),
+                            isPresented: Binding(get: { discardID != nil },
+                                                 set: { if !$0 { discardID = nil } }),
+                            titleVisibility: .visible, presenting: discardID) { id in
+            Button(T("Discard", "放弃草稿"), role: .destructive) {
+                ShaderDraftStore.shared.remove(id)
+                refreshDrafts()
+            }
+            Button(T("Cancel", "取消"), role: .cancel) {}
+        } message: { id in Text("\(id).metal") }
+    }
+
+    private func refreshDrafts() {
+        if !ThumbnailView.stillFrames { draftIDs = ShaderDraftStore.shared.ids() }
+    }
+
+    private var recoveryBar: some View {
+        HStack {
+            Label(T("Local shader drafts · \(draftIDs.count)", "本机着色器草稿 · \(draftIDs.count)"),
+                  systemImage: "doc.badge.clock")
+            Spacer()
+            Menu(T("Recover…", "恢复草稿…")) {
+                ForEach(draftIDs, id: \.self) { id in
+                    Menu("\(id).metal") {
+                        if let effect = library.effect(id: id), effect.origin == .user {
+                            Button(T("Open Draft", "打开草稿")) { editingEffect = effect }
+                        }
+                        Button(T("Save a Copy", "另存副本")) { recoverCopy(id) }
+                        Button(T("Discard…", "放弃草稿…"), role: .destructive) { discardID = id }
+                    }
+                }
+            }.fixedSize().controlSize(.small)
+        }
+        .font(.callout).foregroundStyle(Studio.accent)
+    }
+
+    /// A draft stays recoverable even if its original file was deleted, renamed
+    /// or replaced by an updated bundled effect.
+    private func recoverCopy(_ id: String) {
+        guard let draft = ShaderDraftStore.shared.read(id) else { refreshDrafts(); return }
+        do {
+            let newID = library.uniqueUserID(base: "\(id)-recovered")
+            let url = try library.createUserEffect(id: newID, source: draft.text)
+            guard let copy = library.effect(id: newID), copy.url.standardizedFileURL == url.standardizedFileURL else { throw ShaderFile.Conflict.replaced }
+            ShaderDraftStore.shared.remove(id)
+            refreshDrafts()
+            editingEffect = copy
+        } catch {
+            NSAlert(error: error).runModal()
         }
     }
 
     private func toolbar(count: Int) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
                 Text(SettingsTab.effects.title).font(Studio.heading).foregroundStyle(Studio.ink)
-                Text("\(count)").font(.body.monospacedDigit()).foregroundStyle(.secondary)
-                Spacer()
-
-                Button { createNewEffect() } label: {
-                    Label(T("New Shader", "新建着色器"), systemImage: "plus")
+                Spacer(minLength: 4)
+                HStack(spacing: 2) {
+                    ForEach(EffectFilter.allCases) { item in
+                        Button { filter = item } label: {
+                            Text(item.title).lineLimit(1)
+                                .font(.system(size: 13, weight: filter == item ? .medium : .regular))
+                                .foregroundStyle(filter == item ? Studio.ink : Studio.muted)
+                                .padding(.horizontal, 12)
+                                .frame(height: 28)
+                                .background(filter == item ? Studio.panel : .clear,
+                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(filter == item ? .isSelected : [])
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .fixedSize()
+                .padding(3)
+                .background(Studio.wash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
 
-                Button { importEffect() } label: {
-                    Label(T("Import…", "导入…"), systemImage: "square.and.arrow.down")
-                }
-                .fixedSize()
-
+            HStack(spacing: 10) {
+                let exitEvent = nav.libraryEvent == .open ? WindowEvent.close : nav.libraryEvent
+                Text(T("\(count) effects · Select to use for \(exitEvent.title) or Open window.",
+                       "共 \(count) 款。点击卡片应用到「\(exitEvent.title)」或「打开窗口」。"))
+                    .font(.system(size: 12.5)).foregroundStyle(Studio.muted)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                LibrarySearch(text: $search).frame(width: 184)
                 Menu {
-                    Button {
-                        settings.shuffleExcluded.removeAll()
-                    } label: { Label(T("Include All in Shuffle", "全部加入随机池"), systemImage: "checkmark.circle") }
-                    Button {
-                        settings.shuffleExcluded = Set(library.effects.map(\.id))
-                    } label: { Label(T("Clear Shuffle Pool", "清空随机池"), systemImage: "minus.circle") }
-                    Divider()
+                    Button { createNewEffect() } label: { Label(T("New Shader", "新建着色器"), systemImage: "plus") }
+                    Button { importEffect() } label: { Label(T("Import…", "导入…"), systemImage: "square.and.arrow.down") }
                     Button { NSWorkspace.shared.open(Paths.userEffects) } label: {
                         Label(T("Open Custom Effects Folder", "打开自定义特效文件夹"), systemImage: "folder")
                     }
-                } label: { Image(systemName: "ellipsis.circle").font(.title3) }
+                    Divider()
+                    Button { settings.shuffleExcluded.removeAll() } label: {
+                        Label(T("Include All in Shuffle", "全部加入随机池"), systemImage: "checkmark.circle")
+                    }
+                    Button { settings.shuffleExcluded = Set(library.effects.map(\.id)) } label: {
+                        Label(T("Clear Shuffle Pool", "清空随机池"), systemImage: "minus.circle")
+                    }
+                } label: {
+                    Image(systemName: "plus.circle").font(.system(size: 18)).foregroundStyle(Studio.accent)
+                }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help(T("More options", "更多操作"))
-            }
-
-            HStack(spacing: 12) {
-                ForEach(EffectFilter.allCases) { item in
-                    Button { filter = item } label: {
-                        Text(item.title)
-                            .font(.system(size: 13, weight: item == filter ? .semibold : .regular))
-                            .foregroundStyle(item == filter ? Studio.accent : Color.secondary)
-                            .padding(.vertical, 8).padding(.horizontal, 3)
-                            .overlay(alignment: .bottom) {
-                                if item == filter { Studio.accent.frame(height: 2) }
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(filter == item ? .isSelected : [])
-                }
-                Spacer()
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField(T("Search effects…", "搜索特效…"), text: $search)
-                        .textFieldStyle(.plain)
-                    if !search.isEmpty {
-                        Button { search = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }.buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
-                .frame(minWidth: 136, maxWidth: 206)
+                .help(T("New, import and manage effects", "新建、导入与管理特效"))
+                .accessibilityLabel(T("Manage effects", "管理特效"))
             }
         }
     }
 
     private var emptyState: some View {
         VStack(spacing: 12) {
-            Image(systemName: "sparkles").font(.system(size: 34, weight: .light)).foregroundStyle(.tertiary)
-            Text(filter == .custom && search.isEmpty
+            Image(systemName: filter == .favorites ? "heart" : "sparkles")
+                .font(.system(size: 34, weight: .light)).foregroundStyle(Studio.muted)
+            Text(filter == .favorites && search.isEmpty
+                 ? T("Select the heart on a card to save an effect here.", "点击卡片上的爱心，即可收藏特效。")
+                 : filter == .custom && search.isEmpty
                  ? T("No custom shaders yet. Create one or drop a .metal file here.", "还没有自定义特效，点击「新建着色器」或拖入 .metal 文件即可开始。")
                  : T("No matching effects.", "没有匹配的特效。"))
                 .foregroundStyle(.secondary)
@@ -175,10 +219,7 @@ struct EffectsPane: View {
         let name = id.replacingOccurrences(of: "-", with: " ").capitalized
         let src = EffectLibrary.starterTemplate(name: name)
         guard library.saveUserEffect(id: id, source: src) != nil else { return }
-        if let created = library.effect(id: id) {
-            library.compile(created)
-            editingEffect = created
-        }
+        editingEffect = library.effect(id: id)
     }
 
     private func importEffect() {
@@ -220,11 +261,16 @@ struct EffectsPane: View {
 struct EffectCard: View {
     @ObservedObject var effect: Effect
     @ObservedObject var settings = Settings.shared
+    @EnvironmentObject private var nav: SettingsNavigation
+    let cover: NSImage?
+    let target: WindowEvent?
     var onEdit: (Effect) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
     @State private var replay = 0
     @State private var confirmDelete = false
+    @State private var showParameters = false
 
     private var inShuffle: Binding<Bool> {
         Binding(get: { !settings.shuffleExcluded.contains(effect.id) },
@@ -233,129 +279,88 @@ struct EffectCard: View {
                 })
     }
 
-    private var assignedEvents: [WindowEvent] {
-        WindowEvent.allCases.filter { settings.assignment(for: $0) == .effect(effect.id) }
+    private var selected: Bool {
+        guard let target else { return false }
+        return settings.assignment(for: target) == .effect(effect.id)
+    }
+
+    private var hint: String {
+        guard let target else { return T("No matching event", "没有兼容的窗口动作") }
+        let duration = effect.meta.playbackDuration(speed: settings.speed(for: target))
+        let action = T("Apply to \(target.title)", "应用到「\(target.title)」")
+        return [action, String(format: "%.2f s", duration), effect.meta.displayDescription].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func assign(_ event: WindowEvent, returnToOverview: Bool) {
+        guard effect.isSelectable, effect.meta.events.contains(event) else { return }
+        settings.assignments[event] = .effect(effect.id)
+        nav.libraryEvent = event
+        if returnToOverview {
+            nav.autoplay = settings.isEffectivelyEnabled && !reduceMotion
+            nav.select(.overview)
+        }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ZStack {
-                if let error = effect.error {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(error).font(.system(size: 10, design: .monospaced)).foregroundStyle(.red)
-                            if effect.stoppedByGuard {
-                                Button(T("Turn Back On", "重新启用")) { EffectLibrary.shared.reenable(effect) }
-                                    .controlSize(.small)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                    }
-                    .background(Color.red.opacity(0.06))
-                } else {
-                    EffectThumbnail(effect: effect, replay: replay, animate: hovering)
+        VStack(alignment: .leading, spacing: 9) {
+            artwork
+                .aspectRatio(1.94, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(alignment: .topTrailing) {
+                    LibraryFavorite(effect: effect).padding(9)
                 }
-            }
-            .frame(height: 124)
-            .clipped()
-            .overlay(alignment: .topLeading) {
-                HStack(spacing: 5) {
-                    if effect.origin == .user {
-                        Text(T("Custom", "自定义"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7).padding(.vertical, 3)
-                            .background(Studio.pineTeal, in: RoundedRectangle(cornerRadius: 5))
-                    }
-                    if let first = assignedEvents.first {
-                        Label(first.title, systemImage: "checkmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7).padding(.vertical, 3)
-                            .background(Studio.selection, in: RoundedRectangle(cornerRadius: 5))
-                            .help(assignedEvents.map(\.title).joined(separator: " · "))
+                .overlay(alignment: .topLeading) {
+                    if selected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Studio.onAccent).frame(width: 25, height: 25)
+                            .background(Studio.accent, in: Circle())
+                            .padding(9).allowsHitTesting(false)
                     }
                 }
-                .padding(8)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if hovering && effect.isReady {
-                    Image(systemName: "play.circle.fill")
-                        .font(.system(size: 24)).symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, .black.opacity(0.48))
-                        .padding(8)
-                        .transition(.opacity)
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { ExitEngine.shared.preview(effect) }
-            .help(T("Hover to preview, click to play on screen", "悬停预览，点击在屏幕上试播"))
-            .accessibilityLabel(effect.meta.displayName)
-            .accessibilityHint(effect.meta.events.sorted { $0.rawValue < $1.rawValue }.map(\.title).joined(separator: " · "))
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(effect.meta.displayName)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .lineLimit(1)
-                    Spacer()
-                    Text(String(format: "%.2f s", effect.meta.duration))
-                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                }
-
-                Text(effect.meta.displayDescription ?? " ")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2, reservesSpace: true)
-                    .help(effect.meta.displayDescription ?? "")
-
-                HStack(spacing: 8) {
-                    Toggle(T("Shuffle", "随机"), isOn: inShuffle)
-                        .toggleStyle(.checkbox)
-                        .font(.caption)
-                    Spacer()
-                    Button { ExitEngine.shared.preview(effect) } label: { Image(systemName: "play.fill") }
-                        .help(T("Play on screen", "在屏幕上播放")).disabled(!effect.isReady)
-                    Button { openEditor() } label: { Image(systemName: "curlybraces") }
-                        .help(effect.origin == .user ? T("Open in Shader Studio", "在着色器工作室中编辑")
-                              : T("Copy to Custom & Edit", "复制为自定义并编辑"))
-                    Menu {
-                        if effect.isReady {
-                            Section(T("Use For Event", "设为场景默认")) {
-                                ForEach(effect.meta.events.sorted { $0.rawValue < $1.rawValue }) { ev in
-                                    Button {
-                                        settings.assignments[ev] = .effect(effect.id)
-                                    } label: {
-                                        Label(ev.title, systemImage: settings.assignment(for: ev) == .effect(effect.id) ? "checkmark" : ev.symbol)
-                                    }
-                                }
-                            }
-                            Divider()
+                .overlay(alignment: .bottomTrailing) {
+                    if hovering && effect.isSelectable {
+                        Button { EffectLibrary.shared.playPreview(effect, event: target) } label: {
+                            Image(systemName: "play.fill").font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white).frame(width: 28, height: 28)
+                                .background(.black.opacity(0.54), in: Circle())
                         }
-                        Button { duplicateCopy() } label: { Label(T("Duplicate as Custom", "复制为新特效"), systemImage: "plus.square.on.square") }
-                        Button { exportShader() } label: { Label(T("Export .metal…", "导出 .metal…"), systemImage: "square.and.arrow.up") }
-                        Button { NSWorkspace.shared.open(effect.url) } label: { Label(T("Open in External Editor", "用外部编辑器打开"), systemImage: "arrow.up.forward.square") }
-                        Button { NSWorkspace.shared.activateFileViewerSelecting([effect.url]) } label: { Label(T("Show in Finder", "在访达中显示"), systemImage: "folder") }
-                        if effect.origin == .user {
-                            Divider()
-                            Button(role: .destructive) { confirmDelete = true } label: { Label(T("Move to Trash…", "移到废纸篓…"), systemImage: "trash") }
-                        }
-                    } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .buttonStyle(.plain).padding(8)
+                        .help(T("Play on screen", "在屏幕上试播"))
+                        .accessibilityLabel(T("Play on screen", "在屏幕上试播"))
+                    }
                 }
-                .buttonStyle(.borderless)
-                .padding(.top, 2)
+            HStack(spacing: 7) {
+                Text(effect.meta.displayName)
+                    .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Studio.ink)
+                    .lineLimit(1)
+                Text(effect.origin == .user ? T("Custom", "自定义")
+                     : target == .open ? T("Opening", "登场") : T("Closing", "退场"))
+                    .font(.system(size: 11.5)).foregroundStyle(Studio.muted).fixedSize()
+                Spacer(minLength: 0)
+                if !effect.meta.parameters.isEmpty {
+                    Button { showParameters = true } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .foregroundStyle(settings.effectParameters[effect.id] == nil ? Studio.muted : Studio.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .help(T("Adjust parameters", "调整特效参数"))
+                    .accessibilityLabel(T("Adjust parameters", "调整特效参数"))
+                    .disabled(!effect.isSelectable)
+                    .popover(isPresented: $showParameters) { EffectParameterPanel(effect: effect, event: target) }
+                }
+                Menu { actions } label: {
+                    Image(systemName: "ellipsis").foregroundStyle(Studio.muted).frame(width: 20, height: 18)
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help(T("Assign, shuffle or edit", "指定动作、随机池与编辑"))
+                .accessibilityLabel(T("More options", "更多操作"))
             }
-            .padding(11)
+            .help(hint)
         }
-        .background(RoundedRectangle(cornerRadius: Studio.cardRadius, style: .continuous).fill(Studio.panel))
-        .clipShape(RoundedRectangle(cornerRadius: Studio.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Studio.cardRadius, style: .continuous)
-                .strokeBorder(hovering ? Studio.accent.opacity(0.6) : Studio.hairline, lineWidth: 1)
-        )
+        .contentShape(Rectangle())
         .onHover { h in
-            withAnimation(.easeOut(duration: 0.14)) { hovering = h }
+            hovering = h
             if h { replay += 1 }
         }
         .confirmationDialog(
@@ -368,6 +373,68 @@ struct EffectCard: View {
                 EffectLibrary.shared.rescan()
             }
             Button(T("Cancel", "取消"), role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder private var artwork: some View {
+        if let error = effect.error {
+            Color.red.opacity(0.06).overlay {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(error).font(.system(size: 10, design: .monospaced)).foregroundStyle(.red)
+                        if effect.stoppedByGuard {
+                            Button(T("Turn Back On", "重新启用")) { EffectLibrary.shared.reenable(effect) }
+                                .controlSize(.small)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(10).padding(.trailing, 26)
+                }
+            }
+        } else {
+            // Covers are shared prints. Only a hovered card requests Metal work.
+            Button {
+                if let target { assign(target, returnToOverview: true) }
+            } label: {
+                StudioPrint(image: cover).overlay {
+                    if hovering && !showParameters {
+                        EffectThumbnail(effect: effect, replay: replay, event: target)
+                            .allowsHitTesting(false)
+                    }
+                }.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(target == nil || !effect.isSelectable)
+            .help(hint)
+            .accessibilityLabel(effect.meta.displayName)
+            .accessibilityHint(hint)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if effect.isSelectable {
+            Section(T("Use for", "应用到")) {
+                ForEach(WindowEvent.allCases.filter(effect.meta.events.contains)) { event in
+                    Button { assign(event, returnToOverview: false) } label: {
+                        Label(event.title, systemImage: settings.assignment(for: event) == .effect(effect.id)
+                              ? "checkmark" : event.symbol)
+                    }
+                }
+            }
+            Divider()
+        }
+        Toggle(T("Include in Shuffle", "加入随机池"), isOn: inShuffle)
+        Divider()
+        Button { openEditor() } label: {
+            Label(effect.origin == .user ? T("Edit shader", "编辑着色器") : T("Copy to Custom & Edit", "复制为自定义并编辑"),
+                  systemImage: "curlybraces")
+        }
+        Button { duplicateCopy() } label: { Label(T("Duplicate as Custom", "复制为新特效"), systemImage: "plus.square.on.square") }
+        Button { exportShader() } label: { Label(T("Export .metal…", "导出 .metal…"), systemImage: "square.and.arrow.up") }
+        Button { NSWorkspace.shared.open(effect.url) } label: { Label(T("Open in External Editor", "用外部编辑器打开"), systemImage: "arrow.up.forward.square") }
+        Button { NSWorkspace.shared.activateFileViewerSelecting([effect.url]) } label: { Label(T("Show in Finder", "在访达中显示"), systemImage: "folder") }
+        if effect.origin == .user {
+            Divider()
+            Button(role: .destructive) { confirmDelete = true } label: { Label(T("Move to Trash…", "移到废纸篓…"), systemImage: "trash") }
         }
     }
 
@@ -411,9 +478,11 @@ struct EffectCard: View {
     }
 }
 
-/// A looping live preview of an effect on the demo window.
-struct EffectThumbnail: NSViewRepresentable {
+/// A cached still or a looping preview of an effect on the demo window.
+struct EffectThumbnail: View {
     @ObservedObject var effect: Effect
+    @ObservedObject private var settings = Settings.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Change it to start the loop over (e.g. on hover).
     var replay = 0
     /// The demo window's width and the x of its center, as fractions of the view's width.
@@ -421,26 +490,57 @@ struct EffectThumbnail: NSViewRepresentable {
     var windowCenterX: CGFloat = 0.5
     var transparent = false
     var animate = true
-    var speed: Double = 1
+    var parameterPreview: SIMD4<Float>?
+    var event: WindowEvent?
+    /// Explicit positions are rendered on demand. They never enter the still cache.
+    var progress: Double?
+    var artwork: StylePreset?
 
-    private var restartKey: String { "\(effect.id)#\(effect.revision)#\(replay)" }
+    @State private var inViewport = false
 
-    func makeNSView(context: Context) -> ThumbnailView {
-        let v = ThumbnailView()
-        v.effect = effect
-        v.restartKey = restartKey
-        v.place(width: windowWidth, centerX: windowCenterX)
-        v.setPresentation(transparent: transparent, animate: animate, speed: speed)
-        return v
+    var body: some View {
+        // A lazy grid may prebuild several off-screen rows. Only create an
+        // AppKit surface when the card actually reaches the scroll viewport.
+        let target = event ?? WindowEvent.allCases.first(where: effect.meta.events.contains) ?? .close
+        Color.clear.overlay {
+            if inViewport || ThumbnailView.stillFrames {
+                Surface(effect: effect, replay: replay, width: windowWidth, centerX: windowCenterX,
+                        transparent: transparent, animate: animate && !reduceMotion && progress == nil,
+                        speed: settings.speed(for: target),
+                        params: parameterPreview ?? EffectParameters.values(for: effect, settings: settings),
+                        event: target, progress: progress, artwork: artwork,
+                        lightweight: progress != nil && target != .open && settings.lightweightEffects)
+            }
+        }
+        .onGeometryChange(for: Bool.self) { proxy in
+            guard let viewport = proxy.bounds(of: .scrollView) else { return true }
+            return viewport.intersects(CGRect(origin: .zero, size: proxy.size))
+        } action: { inViewport = $0 }
     }
 
-    func updateNSView(_ v: ThumbnailView, context: Context) {
-        v.place(width: windowWidth, centerX: windowCenterX)
-        v.setPresentation(transparent: transparent, animate: animate, speed: speed)
-        guard v.effect !== effect || v.restartKey != restartKey else { return }
-        v.effect = effect
-        v.restartKey = restartKey
-        v.restart()
+    private struct Surface: NSViewRepresentable {
+        @ObservedObject var effect: Effect
+        let replay: Int
+        let width: CGFloat
+        let centerX: CGFloat
+        let transparent: Bool
+        let animate: Bool
+        let speed: Double
+        let params: SIMD4<Float>
+        let event: WindowEvent
+        let progress: Double?
+        let artwork: StylePreset?
+        let lightweight: Bool
+
+        func makeNSView(context: Context) -> ThumbnailView { ThumbnailView() }
+
+        func updateNSView(_ v: ThumbnailView, context: Context) {
+            v.configure(effect: effect, replay: replay, width: width, centerX: centerX,
+                        transparent: transparent, animate: animate, speed: speed, params: params, event: event,
+                        progress: progress, artwork: artwork, lightweight: lightweight)
+        }
+
+        static func dismantleNSView(_ v: ThumbnailView, coordinator: ()) { v.detach() }
     }
 }
 
@@ -471,7 +571,7 @@ private final class ThumbnailClock {
     }
 
     private func stopIfIdle() {
-        if views.count == 0 {
+        if views.allObjects.isEmpty {
             timer?.invalidate()
             timer = nil
         }
@@ -481,57 +581,116 @@ private final class ThumbnailClock {
         let all = views.allObjects
         if all.isEmpty { stopIfIdle(); return }
         let now = CACurrentMediaTime()
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        for v in all {
-            v.step(now: now, reduceMotion: reduceMotion)
-        }
+        for v in all { v.step(now: now) }
     }
 }
 
-/// Draws one looping thumbnail driven by `ThumbnailClock.shared`.
+/// Static cards keep only an ordinary image layer. A live preview owns a drawable
+/// and participates in the shared clock only while its window is visible.
 final class ThumbnailView: NSView {
-    /// `--snapshot-ui`: draw one still frame into an ordinary layer, which a view snapshot can capture.
+    /// `--snapshot-ui` captures the view synchronously, including off-screen windows.
     static var stillFrames = false
+    private static let stills = ThumbnailCache<NSString, CGImage>()
+    private static var cacheGeneration: UInt64 = 0
+    private static var artworkScale: CGFloat = 0
+    private static var demoBytes = 0
+    private static var sheet: CGImage?
 
-    var effect: Effect? {
-        didSet {
-            renderedStatic = false
-            renderedPauseFrame = false
-            if let effect {
-                useDemoWindow(for: effect)
-                let opening = effect.meta.events == [.open]
-                backdrop.colors = opening
-                    ? [CGColor(red: 0.28, green: 0.33, blue: 0.50, alpha: 1), CGColor(red: 0.15, green: 0.17, blue: 0.30, alpha: 1)]
-                    : [CGColor(red: 0.20, green: 0.38, blue: 0.34, alpha: 1), CGColor(red: 0.06, green: 0.19, blue: 0.20, alpha: 1)]
-            }
-            if Self.stillFrames { needsLayout = true }
-        }
+    /// A late readback may still display on an active view. It must never
+    /// repopulate the caches after a pressure notification or manual purge.
+    static func releaseCaches() {
+        cacheGeneration &+= 1
+        stills.trim(to: 0)
+        demo.removeAll()
+        demoBytes = 0
+        sheet = nil
+        ResourceBudget.shared.report(.thumbnail, bytes: 0)
     }
-    var restartKey = ""
+
+    private static func account(for limit: Int) {
+        stills.trim(to: limit - demoBytes)
+        ResourceBudget.shared.report(.thumbnail, bytes: demoBytes + stills.bytes)
+    }
+
+    private var displayedEffect: Effect?
+    private func bind(_ next: Effect?) {
+        guard displayedEffect !== next else { return }
+        displayedEffect?.hide(from: self)
+        displayedEffect = next
+        next?.display(in: self)
+    }
+
+    func detach() {
+        effect = nil
+        refresh()
+    }
+
+    private var effect: Effect?
+    private var previewEvent: WindowEvent = .close
+    private var revision = -1
+    private var replay = 0
     private var windowWidth: CGFloat = 0.62
     private var windowCenterX: CGFloat = 0.5
     private let stillLayer = CALayer()
-    private let metalLayer = CAMetalLayer()
+    private var metalLayer: CAMetalLayer?
     private let windowLayer = CALayer()
     private let backdrop = CAGradientLayer()
     private var texture: MTLTexture?
     private var start = CACurrentMediaTime()
-    private var renderedStatic = false
-    private var renderedStaticRevision = -1
+    private var stillKey: NSString?
+    private var pendingStill: DispatchWorkItem?
+    private var budgetRetry: DispatchWorkItem?
     private var renderedPauseFrame = false
     private var animate = true
+    private var progress: Double?
+    private var artwork: StylePreset?
+    private var lightweight = false
+    private var waitingForFrame = false
+    private(set) var clockRunning = false
     private var speed: Double = 1
+    private var params = SIMD4<Float>.zero
 
     private func playbackDuration(of effect: Effect) -> Double {
-        max(0.1, effect.meta.duration / max(0.1, speed))
+        effect.meta.playbackDuration(speed: speed)
     }
 
-    func setPresentation(transparent: Bool, animate: Bool, speed: Double) {
+    func configure(effect: Effect, replay: Int, width: CGFloat, centerX: CGFloat,
+                   transparent: Bool, animate: Bool, speed: Double, params: SIMD4<Float>? = nil,
+                   event: WindowEvent? = nil, progress: Double? = nil, artwork: StylePreset? = nil,
+                   lightweight: Bool = false) {
+        let progress = progress.map(PreviewPosition.clamped)
+        let parameters = params ?? EffectParameters.values(for: effect)
         backdrop.isHidden = transparent
-        guard animate != self.animate || speed != self.speed else { return }
+        let revision = effect.isReady ? effect.revision : -1
+        let event = event ?? WindowEvent.allCases.first(where: effect.meta.events.contains) ?? .close
+        let changed = self.effect !== effect || self.revision != revision || previewEvent != event || self.artwork != artwork
+        guard changed || replay != self.replay || animate != self.animate || speed != self.speed
+                || self.progress != progress || self.lightweight != lightweight
+                || width != windowWidth || centerX != windowCenterX || parameters != self.params else { return }
+        self.params = parameters
+        self.progress = progress
+        self.artwork = artwork
+        self.lightweight = lightweight
+        if changed {
+            self.effect = effect
+            self.revision = revision
+            previewEvent = event
+            texture = nil
+            windowLayer.contents = nil
+            backdrop.colors = previewEvent == .open
+                ? [CGColor(red: 0.28, green: 0.33, blue: 0.50, alpha: 1), CGColor(red: 0.15, green: 0.17, blue: 0.30, alpha: 1)]
+                : [CGColor(red: 0.20, green: 0.38, blue: 0.34, alpha: 1), CGColor(red: 0.06, green: 0.19, blue: 0.20, alpha: 1)]
+            cancelStill()
+            stopAnimating()
+        }
+        self.replay = replay
+        windowWidth = width
+        windowCenterX = centerX
         self.speed = speed
         self.animate = animate
-        restart()
+        start = CACurrentMediaTime()
+        renderedPauseFrame = false
+        refresh()
     }
 
     private var rendering = false
@@ -546,31 +705,28 @@ final class ThumbnailView: NSView {
         layer?.addSublayer(windowLayer)
         windowLayer.contentsGravity = .resize
 
-        metalLayer.device = Renderer.shared.device
-        metalLayer.pixelFormat = .bgra8Unorm
-        metalLayer.framebufferOnly = true
-        metalLayer.isOpaque = false
-        metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-        layer?.addSublayer(metalLayer)
-        if Self.stillFrames { layer?.addSublayer(stillLayer) }
+        layer?.addSublayer(stillLayer)
     }
 
-    private func useDemoWindow(for effect: Effect) {
-        let style: StylePreset
-        switch effect.id {
-        case "glitch", "ascii", "warp-speed", "black-hole", "radar-scan", "prism-split", "oldtv":
-            style = .cyberpunk
-        case "confetti", "shatter", "burn", "dust", "melt", "sparkle", "bloom", "petal-breeze":
-            style = .vivid
-        case "selvedge", "origami-fold", "bookfall", "drypoint", "marquetry", "piano-fall", "gilded-edge", "venetian":
-            style = .tactile
-        default:
-            style = .allRandom
+    private func useDemoWindow(for effect: Effect, budget: ThumbnailBudget) {
+        let style = artwork ?? StudioArtwork.style(for: effect.id)
+        if Self.sheet == nil, let sheet = StudioArtwork.coverSheet(maxSize: Int(1440 * budget.artworkScale)) {
+            Self.sheet = sheet
+            Self.demoBytes += sheet.bytesPerRow * sheet.height
+            Self.account(for: budget.limit)
         }
+        // The overview and parameter editor both reuse the same crane. Draw
+        // that one family at higher resolution when the shared budget permits.
+        let demoScale = budget.demoScale(for: style)
         if Self.demo[style] == nil,
-           let image = StudioArtwork.window(for: style) ?? Images.demoWindow(),
+           let image = StudioArtwork.window(for: style, scale: demoScale,
+                                           sheet: demoScale == budget.artworkScale ? Self.sheet : nil) ?? Images.demoWindow(),
            let texture = Renderer.shared.makeTexture(from: image) {
+            let bytes = image.bytesPerRow * image.height + texture.allocatedSize
+            guard Self.demoBytes + bytes <= budget.limit else { return }
             Self.demo[style] = (image, texture)
+            Self.demoBytes += bytes
+            Self.account(for: budget.limit)
         }
         texture = Self.demo[style]?.texture
         windowLayer.contents = Self.demo[style]?.image
@@ -578,23 +734,12 @@ final class ThumbnailView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    deinit { ThumbnailClock.shared.unregister(self) }
+    deinit {
+        pendingStill?.cancel()
+        budgetRetry?.cancel()
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    func restart() {
-        start = CACurrentMediaTime()
-        renderedStatic = false
-        renderedPauseFrame = false
-    }
-
-    func place(width: CGFloat, centerX: CGFloat) {
-        guard width != windowWidth || centerX != windowCenterX else { return }
-        windowWidth = width
-        windowCenterX = centerX
-        renderedStatic = false
-        needsLayout = true
-    }
 
     private var windowRect: CGRect {
         let aspect: CGFloat = 720.0 / 460.0
@@ -610,138 +755,321 @@ final class ThumbnailView: NSView {
 
     override func layout() {
         super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        backdrop.frame = bounds
-        metalLayer.frame = bounds
-        stillLayer.frame = bounds
-        windowLayer.frame = windowRect
-        CATransaction.commit()
-        updateDrawableSize()
-        renderedStatic = false
-        renderedPauseFrame = false
-        if Self.stillFrames { drawStill() }
-    }
-
-    private func drawStill() {
-        let scale = window?.backingScaleFactor ?? 2
-        let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
-        guard let effect, let pipeline = effect.pipeline, size.width > 0, size.height > 0,
-              let off = OffscreenRenderer(width: Int(size.width), height: Int(size.height)) else { return }
-        let isOpen = effect.meta.events == [.open]
-        stillLayer.contents = off.render(pipeline, uniforms: uniforms(at: playbackDuration(of: effect) * 0.45, of: effect, size: size),
-                                         texture: texture)
-        windowLayer.isHidden = !isOpen
+        refresh()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        updateDrawableSize()
+        refresh()
     }
 
-    private func updateDrawableSize() {
-        let scale = window?.backingScaleFactor ?? 2
-        let target = CGSize(width: max((bounds.width * scale).rounded(), 1), height: max((bounds.height * scale).rounded(), 1))
-        metalLayer.contentsScale = scale
-        if metalLayer.drawableSize != target { metalLayer.drawableSize = target }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refresh()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil && !Self.stillFrames {
-            updateDrawableSize()
-            ThumbnailClock.shared.register(self)
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        center.removeObserver(self, name: .folioPerformanceDidChange, object: nil)
+        center.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
+        if let window {
+            center.addObserver(self, selector: #selector(budgetChanged),
+                               name: .folioPerformanceDidChange, object: nil)
+            if let clip = enclosingScrollView?.contentView {
+                clip.postsBoundsChangedNotifications = true
+                center.addObserver(self, selector: #selector(scrolled),
+                                   name: NSView.boundsDidChangeNotification, object: clip)
+            }
+            center.addObserver(self, selector: #selector(visibilityChanged),
+                               name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        }
+        refresh()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        refresh()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        refresh()
+    }
+
+    @objc private func visibilityChanged(_ notification: Notification) { refresh() }
+
+    @objc private func scrolled(_ notification: Notification) {
+        if visible && inViewport != (displayedEffect != nil) { refresh() }
+    }
+
+    @objc private func budgetChanged(_ notification: Notification) {
+        texture = nil
+        windowLayer.contents = nil
+        refresh()
+    }
+
+    private var visible: Bool {
+        window?.occlusionState.contains(.visible) == true && !isHiddenOrHasHiddenAncestor
+    }
+
+    /// NSView.visibleRect may still cover the whole card inside an NSClipView.
+    var inViewport: Bool {
+        guard !visibleRect.isEmpty else { return false }
+        guard let clip = enclosingScrollView?.contentView else { return true }
+        return !bounds.intersection(convert(clip.bounds, from: clip)).isEmpty
+    }
+
+    private func refresh() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        backdrop.frame = bounds
+        stillLayer.frame = bounds
+        windowLayer.frame = windowRect
+
+        guard let window, let effect, !bounds.isEmpty,
+              Self.stillFrames || (visible && inViewport) else {
+            bind(nil)
+            budgetRetry?.cancel()
+            budgetRetry = nil
+            stopAnimating()
+            cancelStill()
+            texture = nil
+            windowLayer.contents = nil
+            return
+        }
+        bind(effect)
+        guard let pipeline = effect.pipeline else { return }
+        let available = ResourceBudget.shared.available(.thumbnail)
+        guard let budget = ThumbnailBudget(bytes: available) else {
+            if Self.demoBytes > 0 || Self.stills.bytes > 0 { Self.releaseCaches() }
+            // A foreground animation can temporarily use the entire shared
+            // budget. No mode change is posted when it returns those buffers.
+            if budgetRetry == nil, !Self.stillFrames {
+                let retry = DispatchWorkItem { [weak self] in
+                    self?.budgetRetry = nil
+                    self?.refresh()
+                }
+                budgetRetry = retry
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: retry)
+            }
+            stopAnimating()
+            cancelStill()
+            texture = nil
+            windowLayer.contents = nil
+            return
+        }
+        budgetRetry?.cancel()
+        budgetRetry = nil
+        if Self.artworkScale != budget.artworkScale || Self.demoBytes > budget.limit {
+            Self.releaseCaches()
+            Self.artworkScale = budget.artworkScale
+            texture = nil
+        }
+        if texture == nil { useDemoWindow(for: effect, budget: budget) }
+        guard texture != nil else { return }
+        Self.account(for: budget.limit)
+        let scale = window.backingScaleFactor
+        let live = (animate || progress != nil) && !Self.stillFrames
+        let size = budget.size(for: bounds.size, scale: scale, animated: live)
+        if progress == 0 && previewEvent != .open {
+            // At the start of a particle-only exit, the real window is still visible.
+            cancelStill()
+            stopAnimating()
+            windowLayer.isHidden = false
+        } else if live {
+            cancelStill()
+            startAnimating(scale: scale, size: size)
+            if progress != nil {
+                if rendering { waitingForFrame = true }
+                else { step(now: CACurrentMediaTime()) }
+            }
         } else {
-            ThumbnailClock.shared.unregister(self)
+            stopAnimating()
+            drawStill(effect, pipeline: pipeline, size: size)
         }
     }
 
-    fileprivate func step(now: CFTimeInterval, reduceMotion: Bool) {
-        guard !Self.stillFrames, !rendering,
-              let window, window.occlusionState.contains(.visible),
-              !visibleRect.isEmpty, !isHiddenOrHasHiddenAncestor,
-              let effect, let pipeline = effect.pipeline else { return }
-        let still = reduceMotion || !animate
-        if still && renderedStatic && renderedStaticRevision == effect.revision { return }
+    private func cancelStill() {
+        guard stillKey != nil else { return }
+        pendingStill?.cancel()
+        pendingStill = nil
+        stillKey = nil
+        stillLayer.contents = nil
+        windowLayer.isHidden = false
+    }
 
-        let isOpen = effect.meta.events == [.open]
-        let duration = playbackDuration(of: effect)
-        let t: Double
-        let inPauseGap: Bool
-        if still {
-            t = duration * 0.45
-            inPauseGap = false
-        } else {
-            let cycle = duration + 0.9
-            t = (now - start).truncatingRemainder(dividingBy: cycle)
-            inPauseGap = t >= duration
+    static func stillCacheKey(_ effect: Effect, uniforms u: ExitUniforms) -> NSString {
+        // A custom replacement can reuse a built-in ID and revision. The monitor
+        // also changes if a prelude reload replaces an otherwise identical effect.
+        let shader = "\(effect.id)#\(effect.revision)#\(effect.sourceHash ?? "")#\(ObjectIdentifier(effect.monitor))"
+        return "\(shader)#\(u.size)#\(u.win)#\(u.duration)#\(u.accent)#\(u.event)#\(u.params)#\(u.hasSnapshot)#\(u.progress)" as NSString
+    }
+
+    private func drawStill(_ effect: Effect, pipeline: MTLRenderPipelineState, size: CGSize) {
+        let u = uniforms(at: playbackDuration(of: effect) * (progress ?? 0.45), of: effect, size: size)
+        let key = "\(Self.stillCacheKey(effect, uniforms: u))#\(artwork?.rawValue ?? "")" as NSString
+        guard key != stillKey else { return }
+        pendingStill?.cancel()
+        pendingStill = nil
+        stillKey = key
+        let generation = Self.cacheGeneration
+        if progress == nil, let image = Self.stills.value(for: key) {
+            displayStill(image)
+            return
         }
 
-        // During the 0.9s rest gap between loops, submit the rest frame once instead of 30×/sec.
-        if inPauseGap && renderedPauseFrame { return }
+        // Snapshot all mutable effect state on main. Only GPU work and readback run on the queue.
+        let monitor = effect.monitor
+        let render = { [texture] () -> CGImage? in
+            guard let off = OffscreenRenderer(width: Int(size.width), height: Int(size.height)),
+                  let image = off.render(pipeline, uniforms: u, texture: texture, watch: monitor.watch) else { return nil }
+            return image
+        }
+        if Self.stillFrames {
+            displayStill(render())
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            let image = render()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.stillKey == key, self.effect?.isReady == true,
+                      self.effect?.monitor === monitor else { return }
+                self.pendingStill = nil
+                if let image, generation == Self.cacheGeneration {
+                    let limit = ResourceBudget.shared.available(.thumbnail)
+                    if Self.demoBytes > limit {
+                        Self.releaseCaches()
+                    } else {
+                        Self.stills.insert(image, for: key, cost: image.height * image.bytesPerRow,
+                                           limit: limit - Self.demoBytes)
+                        Self.account(for: limit)
+                    }
+                }
+                self.displayStill(image)
+            }
+        }
+        pendingStill = work
+        ThumbnailClock.shared.renderQueue.async(execute: work)
+    }
 
+    private func displayStill(_ image: CGImage?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        windowLayer.isHidden = !isOpen && t < duration
+        stillLayer.contents = image
+        windowLayer.isHidden = image != nil && previewEvent != .open
         CATransaction.commit()
+        if image == nil { stillKey = nil }
+    }
 
-        let size = metalLayer.drawableSize
-        guard size.width >= 1, size.height >= 1 else { return }
-        let u = uniforms(at: t, of: effect, size: size)
+    private func startAnimating(scale: CGFloat, size: CGSize) {
+        let metal = metalLayer ?? CAMetalLayer()
+        if metalLayer == nil {
+            metal.device = Renderer.shared.device
+            metal.pixelFormat = .bgra8Unorm
+            metal.framebufferOnly = true
+            metal.isOpaque = false
+            metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            layer?.addSublayer(metal)
+            metalLayer = metal
+            renderedPauseFrame = false
+            start = CACurrentMediaTime()
+        }
+        if progress == nil && !clockRunning {
+            ThumbnailClock.shared.register(self)
+            clockRunning = true
+        } else if progress != nil && clockRunning {
+            ThumbnailClock.shared.unregister(self)
+            clockRunning = false
+        }
+        metal.frame = bounds
+        metal.contentsScale = scale
+        if metal.drawableSize != size {
+            metal.drawableSize = size
+            renderedPauseFrame = false
+        }
+    }
+
+    private func stopAnimating() {
+        waitingForFrame = false
+        guard let metalLayer else { return }
+        if clockRunning { ThumbnailClock.shared.unregister(self); clockRunning = false }
+        metalLayer.removeFromSuperlayer()
+        self.metalLayer = nil
+        windowLayer.isHidden = false
+    }
+
+    fileprivate func step(now: CFTimeInterval) {
+        guard !rendering, let metalLayer else { return }
+        guard visible, inViewport, let effect, let pipeline = effect.pipeline else {
+            refresh()
+            return
+        }
+        let duration = playbackDuration(of: effect)
+        let t = progress.map { $0 * duration } ?? (now - start).truncatingRemainder(dividingBy: duration + 0.9)
+        let inPauseGap = progress == nil && t >= duration
+        // Submit the rest frame once between loops.
+        if inPauseGap && renderedPauseFrame { return }
+
+        let isOpen = previewEvent == .open
+        let u = uniforms(at: t, of: effect, size: metalLayer.drawableSize)
+        let monitor = effect.monitor
         rendering = true
-        let layer = metalLayer, texture = texture, uniforms = u
-        let rev = effect.revision
-        let key = restartKey
-        let wasAnimating = animate
-        let markPause = inPauseGap
-        ThumbnailClock.shared.renderQueue.async { [weak self] in
+        ThumbnailClock.shared.renderQueue.async { [weak self, texture] in
             var committed = false
-            if let drawable = layer.nextDrawable(), let cb = Renderer.shared.queue.makeCommandBuffer() {
+            if let drawable = metalLayer.nextDrawable(), let cb = Renderer.shared.queue.makeCommandBuffer() {
                 let pass = MTLRenderPassDescriptor()
                 pass.colorAttachments[0].texture = drawable.texture
-                Renderer.shared.encode(pipeline, uniforms: uniforms, texture: texture, pass: pass, commandBuffer: cb)
-                EffectGuard.watch(cb, effect: effect)
-                cb.present(drawable)
-                cb.commit()
-                committed = true
+                if Renderer.shared.encode(pipeline, uniforms: u, texture: texture, pass: pass, commandBuffer: cb) {
+                    monitor.watch(cb)
+                    cb.present(drawable)
+                    cb.commit()
+                    committed = true
+                }
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, committed] in
                 guard let self else { return }
                 self.rendering = false
-                if committed && self.restartKey == key && self.animate == wasAnimating {
-                    if still && self.effect?.revision == rev {
-                        self.renderedStatic = true
-                        self.renderedStaticRevision = rev
-                    }
-                    self.renderedPauseFrame = markPause
+                // Coalesce fast scrubbing into a single latest-position redraw.
+                if self.waitingForFrame {
+                    self.waitingForFrame = false
+                    if self.progress != nil { self.step(now: CACurrentMediaTime()) }
                 }
+                guard self.metalLayer === metalLayer, committed else { return }
+                self.renderedPauseFrame = inPauseGap
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.windowLayer.isHidden = !isOpen && !inPauseGap
+                CATransaction.commit()
             }
         }
     }
 
     private func uniforms(at t: Double, of effect: Effect, size: CGSize) -> ExitUniforms {
-        let isOpen = effect.meta.events == [.open]
+        let isOpen = previewEvent == .open
         let duration = playbackDuration(of: effect)
-        let progress = min(t / duration, 1)
+        let finished = isOpen || lightweight || effect.exitStyle == .particles
+        let position = progress ?? (t < duration ? min(t / duration, 1) : (finished ? 1 : 0))
         let px = size.width / max(bounds.width, 1)
         let r = windowRect
         var u = ExitUniforms()
         u.size = SIMD2(Float(size.width), Float(size.height))
         u.win = SIMD4(Float(r.minX * px), Float((bounds.height - r.maxY) * px), Float(r.width * px), Float(r.height * px))
         u.cursor = SIMD2(u.win.x + u.win.z * 0.04, u.win.y + u.win.w * 0.05)
-        u.progress = Float(t < duration ? progress : (isOpen ? 1 : 0))
+        u.progress = Float(position)
         u.time = Float(min(t, duration))
         u.duration = Float(duration)
         u.seed = 0.37
         u.scale = Float(r.width * px / 720)
-        u.event = Int32(isOpen ? WindowEvent.open.rawValue : WindowEvent.close.rawValue)
+        u.event = Int32(previewEvent.rawValue)
+        u.params = params
         u.corner = Float(Images.demoCorner) * u.scale
         if let a = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
             u.accent = SIMD4(Float(a.redComponent), Float(a.greenComponent), Float(a.blueComponent), 1)
         }
-        if t >= duration && !isOpen {
-            u.progress = 0
-        }
+        if lightweight && !isOpen { u.useLightweightExit(for: effect) }
         return u
     }
 }

@@ -6,6 +6,7 @@
 // @duration 0.56
 // @padding 120
 // @events close, quit, minimize
+// @param gravity 1 0..1.4 0.05 Drop distance|下坠距离
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -19,7 +20,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     // Forward: x' = x * (1 - 0.96*E), y' = y + 96*E^2 pt.
     float sx = 1.0 - 0.96 * E;
-    float srcY = q.y - 96.0 * s * E * E;
+    float srcY = q.y - 96.0 * s * E * E * u.params.x;
     float srcX = q.x / sx;
 
     float halfH = u.win.w * 0.5;

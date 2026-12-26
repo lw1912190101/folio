@@ -6,6 +6,7 @@
 // @duration 0.8
 // @padding 160
 // @events close, quit, minimize
+// @param intensity 1 0.25..1.4 0.05 Distortion|干扰强度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -16,7 +17,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float tick = floor(u.time * 24.0) + floor(u.seed * 1000.0);    // stepped like a bad signal
     float I = pow(remap01(t, 0.0, 0.68), 1.25);                       // escalating intensity
     float burst = step(0.55, hash11(tick * 1.7 + 0.3));
-    float amp = I * (0.35 + 0.65 * burst);
+    float amp = I * (0.35 + 0.65 * burst) * u.params.x;
 
     // Collapse to a bright line, then blink out.
     float squash = easeInCubic(remap01(t, 0.68, 0.88));

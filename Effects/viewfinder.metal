@@ -6,6 +6,7 @@
 // @duration 0.54
 // @padding 32
 // @events open
+// @param length 1 0.5..1.5 0.05 Corner length|取景框边长
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -22,7 +23,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float2 corner = hs + float2(offsetPt * s);
 
     // Fast reject outside the bracket corner region.
-    float armLen = clamp(min(u.win.z, u.win.w) * 0.13, 22.0 * s, 38.0 * s);
+    float armLen = clamp(min(u.win.z, u.win.w) * 0.13, 22.0 * s, 38.0 * s) * u.params.x;
     if (q.x > corner.x + 7.0 * s || q.y > corner.y + 7.0 * s) return float4(0.0);
     if (q.x < corner.x - armLen - 7.0 * s && q.y < corner.y - armLen - 7.0 * s) return float4(0.0);
 

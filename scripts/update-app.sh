@@ -1,22 +1,25 @@
 #!/bin/bash
-# Builds Folio.app with the stable local signing identity and updates /Applications/Folio.app in place
-# so macOS Accessibility & Screen Recording permissions are preserved across updates.
+# Updates an existing Folio. A first installation or signing migration is a separate operation.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-
-scripts/build-app.sh
-
-TARGET="/Applications/Folio.app"
-osascript -e 'tell application "Folio" to quit' 2>/dev/null || true
-pkill -f '/Applications/Folio\.app/Contents/MacOS/Folio' 2>/dev/null || true
-sleep 0.4
-
-if [[ -d "$TARGET" ]]; then
-  rsync -a --delete build/Folio.app/ "$TARGET/"
-else
-  ditto build/Folio.app "$TARGET"
+[[ $# -le 1 ]] || { echo "Usage: $0 [Folio.app or release.zip]" >&2; exit 64; }
+candidate="${1:-}"
+if [[ $# == 1 ]]; then
+  [[ -n "$candidate" ]] || exit 64
+  [[ "$candidate" == /* ]] || candidate="$PWD/$candidate"
 fi
-
-codesign --verify --deep --strict "$TARGET"
-open "$TARGET"
-echo "updated and launched $TARGET"
+cd "$(dirname "$0")/.."
+target=/Applications/Folio.app
+[[ -d "$target" && ! -L "$target" ]] || { echo "Expected an existing $target." >&2; exit 1; }
+if [[ -z "$candidate" ]]; then
+  [[ "${BUNDLE_ID:-app.folio.mac}" == app.folio.mac ]] || { echo "Expected app.folio.mac." >&2; exit 1; }
+  UNIVERSAL=1 scripts/build-app.sh
+  candidate=build/Folio.app
+fi
+[[ ! "$candidate" -ef "$target" ]] || { echo "Choose a separate signed candidate." >&2; exit 1; }
+# Compile the same verifier and rollback code shipped inside Folio. This bridge also
+# works from 1.2.1, before the app had its own update UI. Future clients need only a ZIP.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+swiftc Sources/Folio/Core/Core.swift Sources/Folio/Core/Relaunch.swift \
+  Sources/Folio/Updates/*.swift scripts/install-verified.swift -o "$tmp/folio-install"
+"$tmp/folio-install" "$candidate"

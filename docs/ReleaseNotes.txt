@@ -1,0 +1,4 @@
+Folio 1.7.1
+工作室主导航精简为「窗口动效」「特效库」「关窗记录」。实际关窗动效、免截图策略和现有设置保持不变。
+
+Studio now has three main tabs, Window Motion, Effects and Close History. Window animations, capture behavior and saved settings are unchanged.

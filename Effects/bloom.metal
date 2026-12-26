@@ -6,6 +6,7 @@
 // @duration 0.85
 // @padding 100
 // @events open
+// @param intensity 1 0.25..2 0.05 Glow intensity|光晕强度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -39,7 +40,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float3 tint = mix(u.accent.rgb * 1.1 + 0.08, prism, 0.42);
     float3 glow = tint * (outer + inner) + mix(tint, float3(1.0), 0.45) * rim;
 
-    float intensity = env * canvasEdgeFade(u, p, 20.0 * s);
+    float intensity = u.params.x * env * canvasEdgeFade(u, p, 20.0 * s);
     float alpha = clamp((outer * 0.30 + rim * 0.22) * intensity, 0.0, 0.55);
     return float4(glow * intensity, alpha);
 }

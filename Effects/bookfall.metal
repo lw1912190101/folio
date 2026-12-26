@@ -6,6 +6,7 @@
 // @duration 0.62
 // @padding 80
 // @events close, quit, minimize
+// @param gravity 1 0..2 0.05 Drop distance|下落距离
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -24,7 +25,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     // Exact closed-form inverse of (k*x, k*y*cos(theta) + 52*E^2), k = 1 / (1 + 0.42*v*sin(theta)).
     float dx = p.x - topC.x;
-    float dy = p.y - topC.y - 52.0 * s * E * E;
+    float dy = p.y - topC.y - 52.0 * s * E * E * u.params.x;
     if (dy < 0.0) return float4(0.0);
 
     float denom = H * cT - 0.42 * sT * dy;

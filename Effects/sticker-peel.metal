@@ -6,6 +6,7 @@
 // @duration 1.05
 // @padding 220
 // @events close, quit, minimize
+// @param radius 1 0.5..1.5 0.05 Peel radius|卷边半径
 
 // Exact (mip level 0) sample: the peel mapping is discontinuous, so derivative-based
 // mip selection would bleed coarse levels along the fold lines.
@@ -38,7 +39,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     // Phase A: peel the corner back. Phase B: the whole sticker lifts off toward the viewer.
     float peel = remap01(t, 0.0, 0.70);
     float lift = easeInCubic(remap01(t, 0.50, 1.0));
-    float R = (12.0 + 26.0 * peel) * s * sizeK;                     // curl radius grows as it peels
+    float R = (12.0 + 26.0 * peel) * s * sizeK * u.params.x;                     // curl radius grows as it peels
     float c = (0.50 * L + PI * R) * (0.55 * peel + 0.45 * easeInOutQuad(peel));
     const float k = 0.52;                                            // flap foreshortening (lifted toward the viewer)
     float shadowAmt = remap01(c, 0.0, 3.0 * R);

@@ -6,6 +6,7 @@
 // @duration 0.78
 // @padding 40
 // @events close, quit, minimize
+// @param height 1 0.5..1.4 0.05 Dune height|沙丘高度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -38,7 +39,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     // 2. Triangular sand dune with natural angle of repose growing along the bottom edge (uv.y near 1.0).
     float peakX = 0.5 + (u.seed - 0.5) * 0.18;
     float duneGrow = smoothstep(0.04, 0.58, t) * (1.0 - 0.35 * pour);
-    float duneHeight = max(0.0, 0.44 * duneGrow - 0.62 * abs(uv.x - peakX)) + grainNoise * 0.7;
+    float duneHeight = max(0.0, 0.44 * u.params.x * duneGrow - 0.62 * abs(uv.x - peakX)) + grainNoise * 0.7;
     float duneTopY = 1.0 - duneHeight;
 
     // Keep rounded window silhouette at bottom corners cleanly.
@@ -59,7 +60,8 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     // Sparse falling sand grains streaming between the eroding edge and the dune crest.
     if (inSolid < 0.95 && inDune < 0.95 && uv.y > erodeY - 0.06 && uv.y < duneTopY + 0.04) {
-        float2 fallPos = q - float2(0.0, u.time * 280.0 * s);
+        // Grain travel is independent of playback speed.
+        float2 fallPos = q - float2(0.0, (t * 0.78) * 280.0 * s);
         float2 fCell = floor(fallPos / (5.0 * s));
         float fh = hash21(fCell + u.seed * 67.0);
         if (fh > 0.68) {

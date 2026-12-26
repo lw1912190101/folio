@@ -36,14 +36,14 @@ enum Lang {
         }
     }
 
-    /// The Mac's own language list, ignoring the override Exit keeps for its system strings.
+    /// The Mac's own language list, ignoring the override Folio keeps for its system strings.
     static var systemPrefersChinese: Bool {
         let global = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleLanguages"] as? [String]
         return (global ?? Locale.preferredLanguages).first?.hasPrefix("zh") ?? false
     }
 }
 
-/// Light or dark for Exit's own windows.
+/// Light or dark for Folio's own windows.
 enum AppAppearance: String, CaseIterable, Identifiable {
     case system, light, dark
     var id: String { rawValue }
@@ -64,7 +64,7 @@ enum AppAppearance: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Whether macOS itself is dark — for pictures of other apps' windows, which ignore Exit's choice.
+    /// Whether macOS itself is dark — for pictures of other apps' windows, which ignore Folio's choice.
     static var systemIsDark: Bool { UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark" }
 }
 
@@ -152,7 +152,7 @@ enum Paths {
            FileManager.default.fileExists(atPath: res.appendingPathComponent("prelude.metal").path) {
             return res
         }
-        // Sources/Exit/Core/Core.swift -> repo root
+        // Sources/Folio/Core/Core.swift -> repo root
         let repo = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -160,12 +160,12 @@ enum Paths {
     }()
 }
 
-/// Exit's own version, for `@requires`.
+/// Folio's own version, for `@requires`.
 enum AppVersion {
     /// nil when run from source without an app bundle: then every effect is allowed.
     static let current: String? = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
 
-    /// Whether this copy of Exit is at least `version` ("0.3", "0.3.0", "1.2.10").
+    /// Whether this copy of Folio is at least `version` ("0.3", "0.3.0", "1.2.10").
     static func satisfies(_ version: String) -> Bool {
         guard let current else { return true }
         return compare(current, version) != .orderedAscending

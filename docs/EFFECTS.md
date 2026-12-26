@@ -56,6 +56,20 @@ The file starts with `// @key value` comment lines:
 | `@author` | your name | — |
 | `@requires` | oldest Folio version the effect works with, e.g. `1.0`; older versions skip it | — |
 
+## Adjustable parameters
+
+In Folio 1.3 and later, an effect can expose up to four sliders. Click the sliders icon on its card to preview a still while dragging. Release to save and replay. Reset applies only to the selected effect.
+
+```metal
+// @requires 1.3
+// @param intensity 1 0.2..2 0.05 Glow intensity|光晕强度
+// @param wind 0 -1..1 0.05 Wind|风向
+```
+
+Start each declaration with an ID, a default value and a `min..max` range. The optional step defaults to one percent of the range. Supply a step before an optional label, with `|` separating English and Chinese. The default must fall within the range. Bounds must be between −1,000,000 and 1,000,000 with at most 10,000 steps. Invalid and duplicate declarations are ignored.
+
+Use `u.params[0]` through `u.params[3]` in valid declaration order. For example, `float glow = u.params.x * sin(PI * u.progress);` uses the intensity above. Folio saves adjustments by filename and parameter ID. CLI rendering and validation use the declared defaults. Existing effects without parameters continue to work.
+
 ## Uniforms: `constant Exit& u`
 
 | field | type | meaning |
@@ -71,6 +85,7 @@ The file starts with `// @key value` comment lines:
 | `u.event` | int | `EVENT_CLOSE`, `EVENT_QUIT`, `EVENT_MINIMIZE` or `EVENT_OPEN` |
 | `u.hasSnapshot` | int | 1 = real window picture, 0 = stand-in card |
 | `u.corner` | float | window corner radius in pixels |
+| `u.params` | float4 | Slider values in valid declaration order, zero for unused slots |
 | `u.accent` | float4 | the user's system accent color (rgb, 1) |
 
 ## Helpers from the prelude

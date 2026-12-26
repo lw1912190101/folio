@@ -1,424 +1,438 @@
-import AppKit
-import ServiceManagement
 import SwiftUI
-import UniformTypeIdentifiers
 
-/// One shared preview for the four window events.
+/// Reserve the bottom row before sizing the stage. A short window should
+/// still show the names and durations of all four suggested effects.
+private struct OverviewLayout {
+    let width: CGFloat
+    let short: Bool
+    let inset, gap, side, left, height, tileWidth, coverHeight, top: CGFloat
+    var coverGap: CGFloat { width < 930 ? 13 : 18 }
+    var timeline: CGFloat { short ? 44 : 52 }
+
+    init(_ size: CGSize) {
+        width = min(size.width, 1160)
+        short = size.height < 610
+        let compact = width < 930
+        inset = compact ? 24 : 32
+        gap = compact ? 20 : 32
+        side = compact && Lang.isChinese ? 248 : 285
+        left = max(300, width - inset * 2 - gap - side)
+        top = short ? 14 : compact ? 21 : 27
+        tileWidth = max(1, (width - inset * 2 - (compact ? 39 : 54)) / 4)
+        coverHeight = min(tileWidth / 1.94, short ? 104 : 135)
+        let otherRows: CGFloat = short ? 137 : 176
+        let available = size.height - top - otherRows - coverHeight
+        height = max(225, min(left / (compact ? 1.70 : 1.94), available))
+    }
+}
+
 struct OverviewPane: View {
-    @ObservedObject private var settings = Settings.shared
-    @ObservedObject private var library = EffectLibrary.shared
     @EnvironmentObject private var nav: SettingsNavigation
-
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
-    @State private var loginItemError: String?
-    @State private var statusMessage: String?
-    @State private var selected: WindowEvent = .close
-
-    private let speedPresets: [(value: Double, labelEn: String, labelZh: String)] = [
-        (0.7, "0.7× Slow", "0.7× 舒缓"),
-        (1.0, "1.0× Classic", "1.0× 经典"),
-        (1.3, "1.3× Crisp", "1.3× 利落"),
-        (1.6, "1.6× Snappy", "1.6× 疾速"),
-    ]
-
-    var body: some View {
-        GeometryReader { proxy in
-            page(stageHeight: max(224, min(310, (proxy.size.width - 346) / 1.84)))
-        }
-        .onAppear { launchAtLogin = SMAppService.mainApp.status == .enabled }
-    }
-
-    private func page(stageHeight: CGFloat) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                VStack(spacing: 16) {
-                    controls
-                    HStack(spacing: 20) {
-                        EventPrint(event: selected).id(selected)
-                        VStack(spacing: 4) {
-                            ForEach([WindowEvent.close, .quit, .open, .minimize]) { event in
-                                EventLine(event: event, selected: $selected)
-                            }
-                        }
-                        .frame(minWidth: 218, idealWidth: 248, maxWidth: 270)
-                    }
-                    .frame(height: stageHeight)
-                }
-                presetsSection
-                playbackSection
-                systemSection
-            }
-            .frame(maxWidth: 860)
-            .padding(.horizontal, 28)
-            .padding(.vertical, 18)
-            .frame(maxWidth: .infinity)
-        }
-    }
-
-    private var controls: some View {
-        HStack(spacing: 14) {
-            Text(T("Window Motion", "窗口动效")).font(Studio.heading).foregroundStyle(Studio.ink)
-            Spacer(minLength: 4)
-            if !AX.isTrusted() {
-                Button { nav.tab = .diagnostics } label: {
-                    Label(T("Accessibility", "开启辅助功能"), systemImage: "lock.open")
-                }
-            } else if !SnapshotService.hasPermission {
-                Button(T("Screen Recording", "开启屏幕录制")) { nav.tab = .diagnostics }
-            }
-            if let until = settings.pausedUntil, until > Date() {
-                let minutes = max(1, Int(ceil(until.timeIntervalSinceNow / 60)))
-                Button(T("Resume (\(minutes)m left)", "恢复（剩余 \(minutes) 分钟）")) { settings.resumeFromPause() }
-            } else if settings.enabled {
-                Menu {
-                    Button(T("Pause 30 minutes", "暂停 30 分钟")) { settings.pause(for: 30 * 60) }
-                    Button(T("Pause 1 hour", "暂停 1 小时")) { settings.pause(for: 60 * 60) }
-                    Button(T("Pause 3 hours", "暂停 3 小时")) { settings.pause(for: 180 * 60) }
-                } label: {
-                    Label(T("Pause", "暂停"), systemImage: "pause.circle")
-                }
-                .menuStyle(.borderlessButton).fixedSize()
-            }
-            Divider().frame(height: 18)
-            Toggle(T("Effects", "动效开关"),
-                   isOn: Binding(get: { settings.isEffectivelyEnabled }, set: { on in
-                       if on { settings.resumeFromPause() } else { settings.pausedUntil = nil; settings.enabled = false }
-                   }))
-                .toggleStyle(.switch).fixedSize()
-                .help(GlobalHotKey.shortcutDisplay)
-        }
-        .font(.system(size: 12, weight: .medium))
-        .buttonStyle(.plain)
-        .foregroundStyle(Studio.accent)
-    }
-
-    private var presetsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            StudioSectionHeader(T("Style presets", "风格预设")) {
-                Text(statusMessage ?? T("Sets effects, shuffle and speed", "一键切换动效、随机池与速度"))
-                    .font(.caption)
-                    .foregroundStyle(statusMessage == nil ? Color.secondary : Studio.accent)
-            }
-            HStack(alignment: .top, spacing: 14) {
-                ForEach(StylePreset.allCases) { preset in
-                    PresetPrint(preset: preset) {
-                        preset.apply(to: settings, library: library)
-                        statusMessage = T("Applied “\(preset.title)”", "已应用「\(preset.title)」")
-                    }
-                }
-            }
-        }
-        .task(id: statusMessage) {
-            guard statusMessage != nil else { return }
-            do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
-            statusMessage = nil
-        }
-    }
-
-    // MARK: Playback & Speed
-
-    private var playbackSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            StudioSectionHeader(T("Motion & Rendering", "动效速率与渲染"))
-            StudioCard {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text(T("Playback speed", "播放速度")).font(.system(size: 13, weight: .medium))
-                        Spacer()
-                        HStack(spacing: 6) {
-                            ForEach(speedPresets, id: \.value) { p in
-                                let active = abs(settings.speed - p.value) < 0.05
-                                Button(T(p.labelEn, p.labelZh)) {
-                                    withAnimation(.easeOut(duration: 0.15)) { settings.speed = p.value }
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .foregroundStyle(active ? Color.white : Color.secondary)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(active ? Studio.selection : Color.primary.opacity(0.05)))
-                            }
-                        }
-                    }
-                    HStack(spacing: 12) {
-                        StudioSlider(label: T("Playback speed", "播放速度"), value: $settings.speed, range: 0.4...2.5, step: 0.1)
-                        Text(String(format: "%.1f×", settings.speed))
-                            .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                            .frame(width: 42, alignment: .trailing)
-                    }
-                    Divider().opacity(0.5)
-                    StudioToggleRow(
-                        symbol: "shadow",
-                        title: T("Dissolve window drop shadow", "柔和消散窗口阴影"),
-                        detail: T("Fades out a stand-in shadow underneath closing windows so the transition feels seamless.",
-                                  "窗口关闭瞬间同步淡出底部投影，避免系统阴影突然消失造成割裂感。"),
-                        isOn: $settings.windowShadow
-                    )
-                }
-            }
-        }
-    }
-
-    // MARK: System & Preferences
-
-    private var systemSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            StudioSectionHeader(T("Preferences & System", "偏好设置与系统"))
-            StudioCard {
-                VStack(spacing: 12) {
-                    StudioToggleRow(
-                        symbol: "power",
-                        title: T("Launch at login", "登录时自动启动"),
-                        detail: loginItemError ?? T("Start Folio automatically in the menu bar when you sign in.",
-                                                    "登录 macOS 时自动在菜单栏启动 Folio。"),
-                        isOn: Binding(get: { launchAtLogin }, set: { setLaunchAtLogin($0) })
-                    )
-                    Divider().opacity(0.5)
-                    StudioToggleRow(
-                        symbol: "keyboard",
-                        title: T("Global toggle shortcut (\(GlobalHotKey.shortcutDisplay))", "全局一键开关快捷键（\(GlobalHotKey.shortcutDisplay)）"),
-                        detail: T("Quickly enable or disable effects from any app without opening the menu bar.",
-                                  "在任意应用中直接按下快捷键开关特效，无需点击菜单栏。"),
-                        isOn: $settings.globalShortcutEnabled
-                    )
-                    Divider().opacity(0.5)
-                    StudioToggleRow(
-                        symbol: "rectangle.inset.filled.and.person.filled",
-                        title: T("Show subtle on-screen HUD", "切换状态时显示轻提示 HUD"),
-                        detail: T("Displays a brief frosted-glass pill when toggling via shortcut or pausing.",
-                                  "使用快捷键开关或临时暂停时，在屏幕底部短暂显示毛玻璃状态胶囊。"),
-                        isOn: $settings.showHUD
-                    )
-                    Divider().opacity(0.5)
-                    HStack {
-                        Label(T("Language · 语言", "语言 · Language"), systemImage: "globe")
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer()
-                        Picker("", selection: $settings.language) {
-                            ForEach(AppLanguage.allCases) { Text($0.title).tag($0) }
-                        }
-                        .labelsHidden()
-                        .frame(width: 210)
-                    }
-                    Divider().opacity(0.5)
-                    HStack {
-                        Label(T("Appearance", "外观主题"), systemImage: "circle.lefthalf.filled")
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer()
-                        Picker("", selection: $settings.appearance) {
-                            ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 220)
-                    }
-                    Divider().opacity(0.5)
-                    HStack(spacing: 10) {
-                        Label(T("Configuration Backup", "配置备份与还原"), systemImage: "externaldrive.badge.checkmark")
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer()
-                        Button(T("Export JSON…", "导出配置…")) { exportConfig() }
-                            .controlSize(.small)
-                        Button(T("Import JSON…", "导入配置…")) { importConfig() }
-                            .controlSize(.small)
-                        if settings.playCount > 0 {
-                            Button(T("Reset Counter", "计数清零")) { settings.playCount = 0 }
-                                .controlSize(.small)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: Actions
-
-    private func setLaunchAtLogin(_ enabled: Bool) {
-        loginItemError = nil
-        do {
-            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-            launchAtLogin = SMAppService.mainApp.status == .enabled
-        } catch {
-            launchAtLogin = SMAppService.mainApp.status == .enabled
-            loginItemError = error.localizedDescription
-        }
-    }
-
-    private func exportConfig() {
-        guard let data = settings.exportJSON() else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = "folio-settings.json"
-        if panel.runModal() == .OK, let url = panel.url {
-            try? data.write(to: url, options: .atomic)
-        }
-    }
-
-    private func importConfig() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
-        if panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) {
-            do {
-                try settings.importJSON(data)
-                StatusHUD.shared.show(symbol: "checkmark.circle.fill",
-                                      title: T("Configuration Imported", "配置已导入"), tint: .green)
-            } catch {
-                let alert = NSAlert(error: error)
-                alert.runModal()
-            }
-        }
-    }
-}
-
-private struct EventPrint: View {
-    let event: WindowEvent
     @ObservedObject private var settings = Settings.shared
     @ObservedObject private var library = EffectLibrary.shared
+    @StateObject private var artwork = StudioArtwork()
+    @State private var shuffledID: String?
+    @State private var picking = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hovering = false
-    @State private var shuffled: Effect?
 
-    private var sample: Effect? {
-        switch settings.assignment(for: event) {
-        case .off: nil
-        case .effect(let id): library.effect(id: id)
-        case .random: shuffled
+    private var event: WindowEvent { nav.libraryEvent }
+    private var preview: AssignmentPreview {
+        AssignmentPreview(settings.assignment(for: event), for: event, settings: settings, library: library)
+    }
+
+    /// Keep a user's current choice in view, even when selected in a profile
+    /// or the full library. Fill the other three slots with compatible prints.
+    private func suggestions(for preview: AssignmentPreview) -> [Effect] {
+        let curated = event == .open ? ["sparkle", "bloom", "gilded-edge", "fireflies"]
+            : ["confetti", "origami-fold", "pixel-dissolve", "venetian"]
+        let compatible = library.selectableEffects(for: event)
+        var items = curated.compactMap { id in compatible.first { $0.id == id } }
+        if preview.canPlay, let fixed = preview.fixed, !items.contains(where: { $0 === fixed }) {
+            let style = StudioArtwork.style(for: fixed.id)
+            if let index = items.firstIndex(where: { StudioArtwork.style(for: $0.id) == style }) {
+                items[index] = fixed
+            } else { items.insert(fixed, at: 0) }
         }
+        for item in compatible where items.count < 4 && !items.contains(where: { $0 === item }) {
+            items.append(item)
+        }
+        return Array(items.prefix(4))
     }
 
     var body: some View {
-        let assignment = settings.assignment(for: event)
-        Button {
-            if let effect = (assignment == .random && shuffled?.isReady == true ? shuffled : nil) ?? ExitEngine.shared.chooseEffect(for: event) {
-                ExitEngine.shared.preview(effect, event: event)
-            }
-        } label: {
-            ZStack(alignment: .bottomLeading) {
-                StudioPrint(image: StudioArtwork.lake)
-                if hovering && !reduceMotion, let effect = sample, effect.isReady {
-                    Color.black.opacity(0.24)
-                    EffectThumbnail(effect: effect, windowWidth: 0.49, transparent: true, speed: settings.speed)
-                        .padding(.bottom, 28)
+        let preview = preview
+        let sample = preview.fixed ?? preview.shuffle.first { $0.id == shuffledID } ?? preview.shuffle.first
+        GeometryReader { proxy in
+            let layout = OverviewLayout(proxy.size)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .top, spacing: layout.gap) {
+                        StudioMotionStage(event: event, sample: sample, preview: preview, artwork: artwork,
+                                          height: layout.height, short: layout.short, choose: { picking = true }, reshuffle: {
+                            guard let next = preview.shuffle.filter({ $0.id != sample?.id }).randomElement() else { return }
+                            shuffledID = next.id
+                            nav.autoplay = true
+                        })
+                        .id("\(event.rawValue)-\(sample?.id ?? "")-\(preview.assignment == .random)")
+                        .frame(width: layout.left)
+                        .popover(isPresented: $picking, arrowEdge: .trailing) {
+                            EffectChooser(event: event) { picking = false }
+                        }
+                        events(short: layout.short).frame(width: layout.side, height: layout.height + layout.timeline)
+                    }
+                    HStack {
+                        Text(T("Effects for ", "") + event.title + T("", "的特效"))
+                            .font(Studio.serif(21)).foregroundStyle(Studio.ink)
+                        Spacer()
+                        Button { nav.select(.effects) } label: {
+                            HStack(spacing: 6) {
+                                Text(T("Browse effects", "浏览特效库"))
+                                Image(systemName: "arrow.right")
+                            }
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Studio.accent)
+                            .padding(.vertical, 5)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(height: 30)
+                    .padding(.top, layout.short ? 12 : 25).padding(.bottom, layout.short ? 11 : 16)
+                    HStack(alignment: .top, spacing: layout.coverGap) {
+                        ForEach(suggestions(for: preview)) { effect in
+                            StudioEffectPrint(effect: effect, artwork: artwork,
+                                              coverHeight: layout.coverHeight, selected: preview.fixed === effect,
+                                              speed: settings.speed(for: event)) {
+                                settings.assignments[event] = .effect(effect.id)
+                                nav.autoplay = settings.isEffectivelyEnabled && !reduceMotion
+                            }
+                            .frame(width: layout.tileWidth)
+                        }
+                    }
                 }
-                LinearGradient(colors: [.clear, .black.opacity(0.5)], startPoint: .center, endPoint: .bottom)
-                HStack(spacing: 12) {
-                    if assignment != .off {
-                        Image(systemName: "play.fill").font(.system(size: 13, weight: .bold))
-                            .padding(.leading, 2).frame(width: 37, height: 37)
-                            .foregroundStyle(Studio.pineTeal)
-                            .background(.white.opacity(hovering ? 1 : 0.92), in: Circle())
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(event.title).font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.86))
-                        Text(EffectAssignmentRow.title(assignment))
-                            .font(.system(size: 19, weight: .semibold, design: .serif))
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    if case .effect = assignment, let sample {
-                        Text(String(format: "%.2f s", max(0.1, sample.meta.duration / max(0.1, settings.speed))))
-                            .font(.system(size: 11, design: .monospaced))
-                    }
-                }
-                .foregroundStyle(.white)
-                .padding(18)
+                .frame(width: max(0, layout.width - layout.inset * 2), alignment: .leading)
+                .padding(.horizontal, layout.inset)
+                .padding(.top, layout.top).padding(.bottom, layout.short ? 11 : 22)
+                .frame(maxWidth: .infinity)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity)
+        .onChange(of: event) { shuffledID = nil; nav.autoplay = false }
+        .onDisappear { nav.autoplay = false }
+    }
 
-        .buttonStyle(.plain)
-        .disabled(assignment == .off)
-        .accessibilityLabel(T("Play on screen", "在屏幕上试播") + " · " + event.title + " · " + EffectAssignmentRow.title(assignment))
-        .help(reduceMotion ? T("Play on screen", "在屏幕上试播") : T("Hover for a preview, click to play on screen", "悬停预览，点击在屏幕上试播"))
-        .onHover { hovering = $0 }
-        .onChange(of: hovering, initial: true) {
-            shuffled = hovering && assignment == .random ? ExitEngine.shared.chooseEffect(for: event) : nil
+    private func events(short: Bool) -> some View {
+        VStack(spacing: short ? 8 : 12) {
+            HStack {
+                Text(SettingsTab.overview.title).font(Studio.heading).foregroundStyle(Studio.ink)
+                    .lineLimit(1).minimumScaleFactor(0.78)
+                Spacer(minLength: 0)
+                Toggle(T("Enable effects", "开启动效"), isOn: Binding(
+                    get: { settings.isEffectivelyEnabled },
+                    set: { enabled in
+                        if enabled { settings.resumeFromPause() }
+                        else { settings.pausedUntil = nil; settings.enabled = false }
+                    }
+                ))
+                .toggleStyle(StudioMasterSwitch())
+                .help(settings.isEffectivelyEnabled ? T("Turn off effects", "关闭动效") : T("Enable effects", "开启动效"))
+            }
+            .frame(height: short ? 33 : 39).padding(.horizontal, 3)
+            VStack(spacing: 5) {
+                ForEach([WindowEvent.close, .quit, .open, .minimize]) { choice in
+                    StudioEventRow(event: choice, active: event == choice,
+                                   preview: AssignmentPreview(settings.assignment(for: choice), for: choice)) {
+                        nav.libraryEvent = choice
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+            StudioCloseSummary()
         }
     }
 }
 
-private struct EventLine: View {
+private struct StudioEventRow: View {
     let event: WindowEvent
-    @Binding var selected: WindowEvent
-    @ObservedObject private var settings = Settings.shared
-    @ObservedObject private var library = EffectLibrary.shared
-    @State private var choosing = false
+    let active: Bool
+    let preview: AssignmentPreview
+    let select: () -> Void
+    @State private var selecting = false
     @State private var hovering = false
 
     var body: some View {
-        let current = settings.assignment(for: event)
-        let active = selected == event
         HStack(spacing: 0) {
-            Button { selected = event } label: {
+            Button(action: select) {
                 HStack(spacing: 9) {
-                    Image(systemName: event.symbol)
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(active ? Studio.accent : Studio.ink.opacity(0.72))
-                    Text(event.title).font(.system(size: 13, weight: active ? .semibold : .regular))
+                    Image(systemName: event == .quit ? "power" : event.symbol)
+                        .font(.system(size: 16)).frame(width: 19)
+                    Text(event.title).font(.system(size: 14, weight: .medium))
                     Spacer(minLength: 4)
                 }
+                .padding(.leading, 13)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
             }
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityAddTraits(active ? .isSelected : [])
             .help(T("Show in preview", "在左侧预览"))
-            Button {
-                selected = event
-                choosing = true
-            } label: {
-                HStack(spacing: 7) {
-                    Spacer(minLength: 2)
-                    Text(EffectAssignmentRow.title(current))
-                        .font(.system(size: 12.5, weight: .medium)).lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold))
+            Button { select(); selecting = true } label: {
+                HStack(spacing: 10) {
+                    Spacer(minLength: 4)
+                    Text(preview.assignment == .off ? T("Off", "未启用") : preview.title)
+                        .font(.system(size: 13, weight: active ? .semibold : .regular))
+                        .lineLimit(1).minimumScaleFactor(0.82)
+                        .foregroundStyle(active ? Studio.accent : Studio.muted)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .medium)).foregroundStyle(Studio.muted.opacity(0.75))
                 }
+                .padding(.trailing, 15)
                 .frame(maxHeight: .infinity)
-                .foregroundStyle(active ? Studio.accent : Studio.ink.opacity(0.72))
                 .contentShape(Rectangle())
             }
-            .help(EffectAssignmentRow.subtitle(current))
-            .popover(isPresented: $choosing, arrowEdge: .leading) {
-                EffectChooser(event: event) { choosing = false }
+            .help(preview.title + " · " + preview.subtitle)
+            .accessibilityLabel(event.title + " · " + preview.title)
+            .popover(isPresented: $selecting, arrowEdge: .leading) {
+                EffectChooser(event: event) { selecting = false }
             }
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 13)
-        .frame(maxHeight: .infinity)
-        .background(active ? Studio.accent.opacity(0.11) : Color.primary.opacity(hovering ? 0.05 : 0),
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .foregroundStyle(active ? Studio.accent : Studio.ink)
+        .frame(minHeight: 40, maxHeight: .infinity)
+        .background(active || hovering ? Studio.wash : .clear, in: RoundedRectangle(cornerRadius: 12))
         .onHover { hovering = $0 }
     }
 }
 
-private struct PresetPrint: View {
-    let preset: StylePreset
-    let action: () -> Void
+/// Keep time-dependent updates inside the stage. One scrub never redraws the
+/// effect list or writes to Settings.
+private struct StudioMotionStage: View {
+    let event: WindowEvent
+    let sample: Effect?
+    let preview: AssignmentPreview
+    let artwork: StudioArtwork
+    let height: CGFloat
+    let short: Bool
+    let choose: () -> Void
+    let reshuffle: () -> Void
+    @EnvironmentObject private var nav: SettingsNavigation
+    @ObservedObject private var settings = Settings.shared
+    @ObservedObject private var library = EffectLibrary.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var playback = StudioPlayback(progress: 0)
     @State private var hovering = false
 
+    private var speed: Double { settings.speed(for: event) }
+    private var duration: Double { sample?.meta.playbackDuration(speed: speed) ?? 0 }
+    private var enabled: Bool { settings.isEffectivelyEnabled && preview.canPlay }
+    private var ready: Bool { enabled && sample?.isReady == true }
+
+    private var poster: Double {
+        switch sample?.id {
+        case "confetti", "petal-breeze": 0.115
+        case "origami-fold": 0.28
+        case "pixel-dissolve", "bloom": 0.36
+        case "venetian": 0.43
+        case "sparkle", "fireflies": 0.45
+        case "gilded-edge": 0.50
+        default: 0.29
+        }
+    }
+
+    private func toggle() {
+        if playback.progress >= 1 && preview.shuffle.count > 1 {
+            reshuffle()
+        } else {
+            playback.toggle(seconds: duration)
+        }
+    }
+
     var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                StudioPrint(image: StudioArtwork.covers[preset])
-                    .aspectRatio(1.84, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(Studio.accent.opacity(hovering ? 1 : 0), lineWidth: 2))
-                HStack(spacing: 4) {
-                    Text(preset.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                    Spacer(minLength: 0)
-                    if hovering {
-                        Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(Studio.accent)
+        VStack(spacing: short ? 8 : 16) {
+            ZStack {
+                StudioPrint(image: artwork.lake)
+                if enabled, let sample {
+                    if !sample.isReady || (playback.poster && event != .open &&
+                        (settings.lightweightEffects || sample.id == "confetti" || sample.id == "petal-breeze")) {
+                        StudioCrane(image: artwork.crane)
+                    }
+                    EffectThumbnail(effect: sample, windowWidth: 0.435, windowCenterX: 0.476,
+                                    transparent: true, animate: false, event: event,
+                                    progress: playback.poster ? poster : playback.progress, artwork: .tactile)
+                    Button { toggle() } label: {
+                        ZStack {
+                            Color.clear
+                            if hovering || !ready {
+                                Circle().fill(.black.opacity(0.52)).frame(width: 54, height: 54)
+                                    .overlay(Circle().strokeBorder(.white.opacity(0.42)))
+                                if ready {
+                                    Image(systemName: playback.playing ? "pause.fill" : "play.fill")
+                                        .font(.system(size: 20)).foregroundStyle(.white)
+                                } else {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!ready)
+                    .accessibilityLabel(playback.playing ? T("Pause preview", "暂停预览") : T("Play preview", "播放预览"))
+                    .onHover { hovering = $0 }
+                    .contextMenu {
+                        Button(T("Play on screen", "在屏幕上试播")) {
+                            preview.play(event, preferred: sample)
+                        }
+                        Button(T("Choose an effect…", "选择特效…"), action: choose)
+                    }
+                } else {
+                    StudioCrane(image: artwork.crane)
+                    Color.black.opacity(0.42)
+                    HStack(spacing: 12) {
+                        Text(unavailable).font(.system(size: 15, weight: .medium)).foregroundStyle(.white)
+                        Button(settings.isEffectivelyEnabled ? T("Choose effect", "选择特效") : T("Enable", "启用")) {
+                            if settings.isEffectivelyEnabled { choose() } else { settings.resumeFromPause() }
+                        }
+                        .buttonStyle(.borderedProminent).tint(Studio.pineTeal)
                     }
                 }
             }
+            .frame(height: height)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .studioPlaybackLifecycle(playback)
+            HStack(spacing: 16) {
+                StudioTimeline(playback: playback, label: T("Preview timeline", "动效时间轴"),
+                               time: String(format: "%.2f / %.2f s", duration * (playback.poster ? poster : playback.progress), duration),
+                               toggle: toggle)
+                    .disabled(!ready)
+                speedMenu.disabled(!enabled)
+            }
+        }
+        .onAppear {
+            playback.setPoster(poster)
+            if !enabled { nav.autoplay = false }
+        }
+        .onChange(of: nav.autoplay && ready, initial: true) { _, requested in
+            guard requested else { return }
+            nav.autoplay = false
+            if !reduceMotion { playback.start(seconds: duration) }
+        }
+        .onChange(of: enabled) { if !enabled { playback.pause(); nav.autoplay = false } }
+        .onChange(of: speed) { playback.pause() }
+        .onChange(of: settings.lightweightEffects) { playback.pause() }
+    }
+
+    private var unavailable: String {
+        if !settings.isEffectivelyEnabled {
+            return settings.enabled ? T("Effects paused", "动效已暂停") : T("Effects off", "动效已关闭")
+        }
+        if preview.assignment == .off { return T("No effect assigned", "此动作未分配特效") }
+        return preview.assignment == .random ? T("Empty shuffle pool", "随机池为空") : T("Effect unavailable", "特效暂不可用")
+    }
+
+    private var speedMenu: some View {
+        Menu {
+            ForEach([0.5, 0.7, 1.0, 1.3, 1.6, 2.0, 2.5], id: \.self) { value in
+                Button {
+                    settings.setSpeed(value, for: event)
+                } label: {
+                    if abs(speed - value) < 0.001 {
+                        Label(String(format: "%.1f×", value), systemImage: "checkmark")
+                    } else {
+                        Text(String(format: "%.1f×", value))
+                    }
+                }
+            }
+            Divider()
+            Button(T("Use default", "使用默认速度") + String(format: " · %.1f×", settings.speed)) {
+                settings.setSpeed(settings.speed, for: event)
+            }
+        } label: {
+            HStack(spacing: 7) {
+                Text(String(format: "%.1f×", speed)).font(.system(size: 13, weight: .medium).monospacedDigit())
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(Studio.ink)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help(event.title + " · " + T("Playback speed", "播放速度"))
+    }
+}
+
+private struct StudioEffectPrint: View {
+    let effect: Effect
+    let artwork: StudioArtwork
+    let coverHeight: CGFloat
+    let selected: Bool
+    let speed: Double
+    let choose: () -> Void
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: choose) {
+            VStack(alignment: .leading, spacing: 10) {
+                StudioPrint(image: artwork.covers[StudioArtwork.style(for: effect.id)])
+                    .frame(height: coverHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(alignment: .topTrailing) {
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Studio.pineTeal)
+                                .frame(width: 23, height: 23)
+                                .background(Studio.warmIvory, in: Circle())
+                                .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                                .padding(9)
+                        }
+                    }
+                    .overlay {
+                        if selected {
+                            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                .stroke(Studio.accent, lineWidth: 2).padding(-4)
+                        }
+                    }
+                    .offset(y: hovering && !reduceMotion ? -3 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
+                HStack(spacing: 6) {
+                    Text(effect.meta.displayName)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Studio.ink).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text(String(format: "%.2f s", effect.meta.playbackDuration(speed: speed)))
+                        .font(.system(size: 12).monospacedDigit()).foregroundStyle(Studio.muted)
+                        .fixedSize()
+                }
+                .padding(.horizontal, 1)
+            }
             .contentShape(Rectangle())
         }
+        .frame(maxWidth: .infinity)
         .buttonStyle(.plain)
-        .accessibilityHint(preset.subtitle)
-        .help(preset.subtitle)
+        .help(effect.meta.displayName)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hovering = $0 }
+    }
+}
+
+private struct StudioMasterSwitch: ToggleStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button { configuration.isOn.toggle() } label: {
+            Capsule()
+                .fill(configuration.isOn ? Color(red: 0.145, green: 0.447, blue: 0.384) : Studio.hairline)
+                .frame(width: 41, height: 24)
+                .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                    Circle().fill(.white).frame(width: 18, height: 18)
+                        .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
+                        .padding(.horizontal, 3)
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isOn)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
     }
 }

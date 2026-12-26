@@ -6,6 +6,7 @@
 // @duration 0.78
 // @padding 70
 // @events open
+// @param width 1 0.4..2.5 0.05 Beam width|扫描光束宽度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -25,7 +26,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     float scanEnv = sin(PI * remap01(t, 0.04, 0.84));
     // Razor-sharp bright core + upward trailing energy wake.
-    float core = exp(-abs(dy) / (2.0 * s)) * 1.15;
+    float core = exp(-abs(dy) / (2.0 * s * u.params.x)) * 1.15;
     float trail = (dy < 0.0) ? exp(dy / (52.0 * s)) * 0.26 : exp(-dy / (8.0 * s)) * 0.18;
     // Subtle precision micro-grid inside the trailing wake.
     float2 gridF = abs(fract((p - u.win.xy) / (18.0 * s)) - 0.5);

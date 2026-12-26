@@ -6,6 +6,7 @@
 // @duration 0.64
 // @padding 220
 // @events close, quit, minimize
+// @param stretch 1 0.5..1.6 0.05 Stretch|拉伸幅度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -25,7 +26,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float ang = (fract(u.seed * 5.3) < 0.72) ? 0.0 : (u.seed < 0.86 ? 0.22 : -0.22);
     float2 d = rot(-ang) * (p - c);
 
-    float sx = 1.0 - 0.06 * charge + 3.4 * warp;
+    float sx = 1.0 - 0.06 * charge + 3.4 * warp * u.params.x;
     float sy = max(1.0 + 0.03 * charge - 0.96 * collapse, 0.015);
     float2 q = float2(d.x / sx, d.y / sy);
 

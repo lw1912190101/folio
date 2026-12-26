@@ -6,6 +6,7 @@
 // @duration 0.78
 // @padding 32
 // @events close, quit, minimize
+// @param fiber 1 0..2 0.05 Paper texture|纸张纹理
 
 static inline float ink_smin(float a, float b, float k) {
     float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
@@ -48,7 +49,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float d = ink_smin(ink_smin(d1, d2, 0.22), d3, 0.22);
 
     // Subtle xuan-paper fiber edge modulation (fades in smoothly from t=0).
-    float fiber = (noise(p / (22.0 * s) + u.seed * 29.0) - 0.5) * 0.14 * smoothstep(0.0, 0.12, t);
+    float fiber = (noise(p / (22.0 * s) + u.seed * 29.0) - 0.5) * 0.14 * u.params.x * smoothstep(0.0, 0.12, t);
     float e = d + fiber;
 
     if (e < -0.14) return float4(0.0);

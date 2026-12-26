@@ -6,6 +6,7 @@
 // @duration 0.64
 // @padding 16
 // @events open
+// @param width 1 0.4..2 0.05 Line width|描金宽度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -64,7 +65,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float g = exp(-(h / 0.10) * (h / 0.10));
 
     float env = sin(PI * t);
-    float rLine = 1.0 - smoothstep(1.6, 2.7, abs(d));
+    float rLine = 1.0 - smoothstep(1.6 * u.params.x, 2.7 * u.params.x, abs(d));
     float rHalo = exp(-(d / 5.8) * (d / 5.8)) * g;
 
     float lineA = env * rLine * (0.36 + 0.48 * g);

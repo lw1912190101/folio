@@ -14,12 +14,19 @@ enum EffectValidator {
 
     /// Runs the full shader check suite (compile, seamless frame 0, clean transparent frame 1,
     /// mid-frame activity, and Retina GPU frame time). Thread-safe.
-    static func validateDetailed(_ code: String, budgetMs: Double = 8.0) -> Report {
-        let lib = EffectLibrary.shared
-        let result = lib.compile(source: code, fileName: "effect.metal")
-        guard let pipeline = result.pipeline else {
-            return Report(problems: ["Compile failed:\n" + (result.error ?? "unknown error")],
-                          frameMs: nil, canvasWidth: 0, canvasHeight: 0)
+    /// The editor can supply an existing pipeline for this exact source revision.
+    static func validateDetailed(_ code: String, pipeline existingPipeline: MTLRenderPipelineState? = nil,
+                                 budgetMs: Double = 8.0) -> Report {
+        let pipeline: MTLRenderPipelineState
+        if let existingPipeline {
+            pipeline = existingPipeline
+        } else {
+            let result = EffectLibrary.shared.compile(source: code, fileName: "effect.metal")
+            guard let compiled = result.pipeline else {
+                return Report(problems: ["Compile failed:\n" + (result.error ?? "unknown error")],
+                              frameMs: nil, canvasWidth: 0, canvasHeight: 0)
+            }
+            pipeline = compiled
         }
         let meta = EffectMeta.parse(source: code, fallbackName: "effect")
         let isOpen = meta.events == [.open]
@@ -40,6 +47,7 @@ enum EffectValidator {
         }
 
         var u = ExitUniforms()
+        u.params = EffectParameters.resolve(meta)
         u.size = SIMD2(Float(canvasW), Float(canvasH))
         let wx = (CGFloat(canvasW) - winPt.width) / 2, wy = (CGFloat(canvasH) - winPt.height) / 2
         u.win = SIMD4(Float(wx), Float(wy), Float(winPt.width), Float(winPt.height))
@@ -50,10 +58,10 @@ enum EffectValidator {
         u.corner = Float(Images.demoCorner)
         u.event = Int32(isOpen ? WindowEvent.open.rawValue : WindowEvent.close.rawValue)
 
-        func frame(_ p: Float) -> [UInt8]? {
+        func frame(_ p: Float, withImage: Bool = true) -> [UInt8]? {
             u.progress = p
             u.time = p * u.duration
-            return off.renderBytes(pipeline, uniforms: u, texture: tex)
+            return off.renderBytes(pipeline, uniforms: u, texture: withImage ? tex : nil)
         }
 
         // Expected first frame: the window, untouched, on a transparent canvas.
@@ -107,7 +115,7 @@ enum EffectValidator {
             }
         } else {
             let d0 = meanDiff(f0, expected)
-            if d0 > 0.006 {
+            if meta.declaredExit != .independent && d0 > 0.006 {
                 problems.append(T(String(format: "At progress 0 the output differs from the untouched window (diff %.3f). Return sampleWindow(tex, u, p) for a seamless start.", d0),
                                   String(format: "在 progress == 0 时画面与原窗口不一致（误差 %.3f），需返回 sampleWindow(tex, u, p) 保证无缝衔接。", d0)))
             }
@@ -118,6 +126,34 @@ enum EffectValidator {
             }
             if meanDiff(fMid, f0) < 0.002 {
                 problems.append(T("At progress 0.45 the output still looks untouched.", "在 progress == 0.45 时几乎没有可见变化。"))
+            }
+            if let declared = meta.declaredExit {
+                if declared == .independent && meta.samplesTexture {
+                    problems.append(T("Independent exits must not sample the window.",
+                                      "纯粒子退场不能采样窗口纹理。"))
+                }
+                // Compare a colorful window and a transparent binding, including
+                // the very first visible frame and the fully transparent end.
+                u.hasSnapshot = 0
+                for t: Float in [0, 0.45, 1] {
+                    guard let plain = frame(t, withImage: false), let withImage = frame(t),
+                          plain.elementsEqual(withImage) else {
+                        problems.append(T("The lightweight exit depends on the window image.",
+                                          "轻量退场仍依赖窗口画面，或渲染失败。"))
+                        break
+                    }
+                    let alpha = alphaStats(plain)
+                    if t < 1 && (alpha.max < 24 || alpha.mean > 0.35) {
+                        problems.append(T("Lightweight exits need visible details on a mostly transparent canvas.",
+                                          "轻量退场的首帧和中段需要有可见细节，并保留大部分透明区域。"))
+                        break
+                    }
+                    if t == 1 && (alpha.max > 6 || lightStats(plain) > 0.004) {
+                        problems.append(T("The lightweight exit must end fully transparent.",
+                                          "轻量退场的末帧必须完全透明。"))
+                    }
+                }
+                u.hasSnapshot = 1
             }
         }
 

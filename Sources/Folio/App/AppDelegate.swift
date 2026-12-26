@@ -2,15 +2,18 @@ import AppKit
 import Combine
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var settingsWindow: NSWindow?
+    private var releaseWindow: DispatchWorkItem?
     private var permissionTimer: Timer?
     private var cancellables: Set<AnyCancellable> = []
     let navigation = SettingsNavigation()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = Settings.shared.appearance.nsAppearance
+        SceneController.shared.start()
+        PerformanceController.shared.start()
         installMainMenu()
 
         // Install menu bar status item immediately for instant launch responsiveness.
@@ -18,13 +21,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusIcon()
         let menu = NSMenu()
         menu.delegate = self
+        menu.autoenablesItems = false
         statusItem.menu = menu
 
-        // Compile currently assigned effects first, then the remaining library in parallel across CPU cores.
-        let priorityIDs = Set(Settings.shared.assignments.values.compactMap(\.effectID))
-            .union(Settings.shared.appOverrides.values.compactMap(\.effectID))
-        EffectLibrary.shared.loadAll(priorityIDs: priorityIDs)
+        EffectLibrary.shared.loadForStartup(full: CommandLine.arguments.contains(UpdateHelper.healthFlag))
         EffectLibrary.shared.startWatching()
+        NotificationCenter.default.publisher(for: .folioSceneDidChange)
+            .sink { [weak self] _ in self?.updateStatusIcon() }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)
+            .sink { [weak self] note in
+                guard let self, let window = note.object as? FolioWindow, window === self.settingsWindow else { return }
+                self.scheduleRelease()
+            }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .folioPerformanceDidChange)
+            .sink { [weak self] _ in
+                guard PerformanceController.shared.current.pressured else { return }
+                ThumbnailView.releaseCaches()
+                if self?.settingsWindow?.isVisible == false { self?.scheduleRelease() }
+                if !UpdateChecker.shared.monitoring {
+                    EffectLibrary.shared.trimUnusedPipelines()
+                }
+            }.store(in: &cancellables)
 
         Publishers.Merge(
             Settings.shared.$enabled.map { _ in () },
@@ -46,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .store(in: &cancellables)
         configureGlobalShortcut(Settings.shared.globalShortcutEnabled)
 
-        // `Exit --preview <effect-id>`: play one effect on the demo window, then quit.
+        // `Folio --preview <effect-id>`: play one effect on the demo window, then quit.
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--preview"), i + 1 < args.count {
             let id = args[i + 1]
@@ -54,12 +71,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let e = EffectLibrary.shared.effect(id: id) else { print("no effect \(id)"); exit(2) }
                 EffectLibrary.shared.compile(e, synchronously: true)
                 ExitEngine.shared.overlay.prewarm()
-                ExitEngine.shared.preview(e)
-                DispatchQueue.main.asyncAfter(deadline: .now() + e.meta.duration / Settings.shared.speed + 0.6) { exit(0) }
+                let event: WindowEvent = e.meta.events.contains(.close) ? .close : e.meta.events.first ?? .close
+                ExitEngine.shared.preview(e, event: event)
+                DispatchQueue.main.asyncAfter(deadline: .now() + e.meta.playbackDuration(speed: Settings.shared.speed(for: event)) + 0.6) { exit(0) }
             }
             return
         }
 
+        UpdateChecker.shared.startIfEnabled()
+        PerformanceHistory.shared.start()
+        UpdateChecker.shared.$monitoring.removeDuplicates().dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { checking in
+                if !checking { EffectLibrary.shared.trimUnusedPipelines() }
+            }.store(in: &cancellables)
+        // A visible card holds its own shader. Reclaim scrolled-off or dismissed
+        // previews even when the studio itself remains open on another page.
+        Publishers.MergeMany([
+            EffectLibrary.shared.objectWillChange.eraseToAnyPublisher(),
+            EffectLibrary.shared.previewReleased.eraseToAnyPublisher(),
+            Settings.shared.$assignments.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Settings.shared.$appOverrides.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Settings.shared.$excludedApps.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Settings.shared.$enabled.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            Settings.shared.$shuffleExcluded.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        ]).debounce(for: .seconds(4), scheduler: DispatchQueue.main)
+            .sink { _ in
+                if !UpdateChecker.shared.monitoring { EffectLibrary.shared.trimUnusedPipelines() }
+            }.store(in: &cancellables)
+        FolderSync.shared.start()
+        if args.contains(UpdateHelper.healthFlag) {
+            let health = StartupHealth()
+            UpdateHelper.acknowledgeWhenReady { health.ready() }
+        }
         if AX.isTrusted() {
             ExitEngine.shared.start()
         } else {
@@ -68,7 +112,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !FolderSync.shared.applying else { NSSound.beep(); return .terminateCancel }
+        return ShaderEditingGuard.shared.canProceed() ? .terminateNow : .terminateCancel
+    }
+
+    private func scheduleRelease() {
+        releaseWindow?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let window = self.settingsWindow, !window.isVisible, !window.isMiniaturized,
+                  window.attachedSheet == nil, ShaderEditingGuard.shared.editingID == nil else { return }
+            window.contentViewController = nil
+            window.contentView = nil
+            self.settingsWindow = nil
+            ThumbnailView.releaseCaches()
+            if !UpdateChecker.shared.monitoring { EffectLibrary.shared.trimUnusedPipelines() }
+            // Allow AppKit to drain the hosting tree and any last GPU work.
+            // Skip if the Studio has reopened or another window is animating.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.settingsWindow == nil,
+                      ExitEngine.shared.overlay.activeCount == 0,
+                      ShaderEditingGuard.shared.editingID == nil,
+                      !UpdateChecker.shared.monitoring, !UpdateChecker.shared.installing else { return }
+                ExitEngine.shared.overlay.discardIdlePanels()
+                DispatchQueue.global(qos: .utility).async {
+                    _ = malloc_zone_pressure_relief(nil, 0)
+                }
+            }
+        }
+        releaseWindow = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (PerformanceController.shared.current.pressured ? 0.25 : 6), execute: work)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        UpdateHelper.markCleanExit()
+        UpdateChecker.shared.discard()
         GlobalHotKey.shared.stop()
     }
 
@@ -103,12 +181,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
             guard AX.isTrusted() else { return }
             t.invalidate()
-            self?.permissionTimer = nil
+            MainActor.assumeIsolated { self?.permissionTimer = nil }
             ExitEngine.shared.start()
         }
     }
 
-    /// Exit shows no menu bar of its own, but the Settings window's shortcuts (⌘W, ⌘M, ⌘Q,
+    /// Folio shows no menu bar of its own, but the Settings window's shortcuts (⌘W, ⌘M, ⌘Q,
     /// cut / copy / paste / undo in editors) still come from the main menu.
     private func installMainMenu() {
         let main = NSMenu()
@@ -149,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateStatusIcon() {
-        let active = Settings.shared.isEffectivelyEnabled
+        let active = Settings.shared.isEffectivelyEnabled && !SceneController.shared.current.pauseEffects
         let name = active ? "square.2.layers.3d.top.filled" : "square.2.layers.3d"
         let desc = active ? T("Folio · Active", "Folio · 运行中") : T("Folio · Paused", "Folio · 已暂停")
         let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
@@ -170,6 +248,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggle.state = s.isEffectivelyEnabled ? .on : .off
         toggle.target = self
         menu.addItem(toggle)
+        let light = NSMenuItem(title: T("Lightweight Exits", "轻量退场"), action: #selector(toggleLightweight), keyEquivalent: "")
+        light.target = self
+        light.state = s.lightweightEffects ? .on : .off
+        menu.addItem(light)
+
+        let scenes = SceneController.shared
+        if !scenes.current.active.isEmpty {
+            let name = scenes.current.title + (scenes.current.pauseEffects ? T(" · Paused", " · 暂停中") : "")
+            let active = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+            active.isEnabled = false
+            menu.addItem(active)
+        }
+        let share = NSMenuItem(title: T("Pause for Sharing", "共享演示时暂停"), action: #selector(toggleShare), keyEquivalent: "")
+        share.target = self
+        share.state = scenes.manualShare ? .on : .off
+        menu.addItem(share)
 
         if let until = s.pausedUntil, until > Date() {
             let mins = max(1, Int(ceil(until.timeIntervalSinceNow / 60)))
@@ -207,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         for event in [WindowEvent.close, .quit, .open, .minimize] {
-            let item = NSMenuItem(title: "\(event.title): \(assignmentTitle(s.assignment(for: event)))", action: nil, keyEquivalent: "")
+            let item = NSMenuItem(title: "\(event.title): \(menuTitle(for: event))", action: nil, keyEquivalent: "")
             item.image = NSImage(systemSymbolName: event.symbol, accessibilityDescription: nil)
             item.submenu = assignmentMenu(for: event)
             menu.addItem(item)
@@ -227,16 +321,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         presets.submenu = presetsMenu
         menu.addItem(presets)
 
+        let profiles = NSMenuItem(title: T("My Profiles", "我的方案"), action: nil, keyEquivalent: "")
+        profiles.image = NSImage(systemSymbolName: "bookmark", accessibilityDescription: nil)
+        let sub = NSMenu()
+        let current = MotionValues(s)
+        for profile in s.profiles {
+            let choice = NSMenuItem(title: profile.name, action: #selector(applyProfile(_:)), keyEquivalent: "")
+            choice.representedObject = profile.id
+            choice.target = self
+            choice.toolTip = profile.summary
+            choice.state = profile.values == current ? .on : .off
+            sub.addItem(choice)
+        }
+        if !s.profiles.isEmpty { sub.addItem(.separator()) }
+        let manage = NSMenuItem(title: T("Manage Profiles…", "管理方案…"), action: #selector(manageProfiles), keyEquivalent: "")
+        manage.target = self
+        sub.addItem(manage)
+        profiles.submenu = sub
+        menu.addItem(profiles)
+
         menu.addItem(.separator())
         let testClose = NSMenuItem(title: T("Test Current Close Effect", "试播当前关闭特效"), action: #selector(testCloseEffect), keyEquivalent: "")
         testClose.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
         testClose.target = self
-        testClose.isEnabled = s.assignment(for: .close) != .off
+        testClose.isEnabled = !menuCandidates(for: .close).isEmpty
         menu.addItem(testClose)
 
         let preview = NSMenuItem(title: T("Preview Effect", "预览特效"), action: nil, keyEquivalent: "")
         preview.image = NSImage(systemSymbolName: "play.circle", accessibilityDescription: nil)
         let pm = NSMenu()
+        pm.autoenablesItems = false
         let exitEffects = EffectLibrary.shared.effects.filter { $0.meta.events != [.open] }
         let openEffects = EffectLibrary.shared.effects.filter { $0.meta.events == [.open] }
         if !exitEffects.isEmpty {
@@ -262,8 +376,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
         let updateTitle: String = {
-            if let release = MainActor.assumeIsolated({ UpdateChecker.shared.availableRelease }) {
-                return T("Update Available (v\(release.version))…", "发现新版本（v\(release.version)）…")
+            if let version = MainActor.assumeIsolated({ UpdateChecker.shared.upcomingVersion }) {
+                return T("Update Available (v\(version))…", "发现新版本（v\(version)）…")
             }
             return T("Check for Updates…", "检查更新…")
         }()
@@ -284,17 +398,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let it = NSMenuItem(title: e.meta.displayName, action: #selector(previewEffect(_:)), keyEquivalent: "")
         it.representedObject = e.id
         it.target = self
-        it.isEnabled = e.isReady
+        it.isEnabled = e.isSelectable
         it.toolTip = e.meta.displayDescription
         return it
-    }
-
-    private func assignmentTitle(_ a: Assignment) -> String {
-        switch a {
-        case .off: T("Off", "关闭")
-        case .random: T("Shuffle", "随机")
-        case .effect(let id): EffectLibrary.shared.effect(id: id)?.meta.displayName ?? id
-        }
     }
 
     private func assignmentMenu(for event: WindowEvent) -> NSMenu {
@@ -311,13 +417,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(T("Off", "关闭"), .off)
         add(T("Shuffle", "随机"), .random)
         m.addItem(.separator())
-        for e in EffectLibrary.shared.effects where e.meta.events.contains(event) && e.isReady {
+        for e in EffectLibrary.shared.effects where e.meta.events.contains(event) && e.isSelectable {
             add(e.meta.displayName, .effect(e.id), tip: e.meta.displayDescription)
         }
         return m
     }
 
+    @objc private func toggleShare() { SceneController.shared.manualShare.toggle() }
+    @objc private func manageProfiles() { openSettings(tab: .profiles) }
+    @objc private func applyProfile(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let profile = Settings.shared.profiles.first(where: { $0.id == id }) else { return }
+        profile.values.apply(to: Settings.shared)
+        StatusHUD.shared.show(symbol: "bookmark.fill", title: profile.name,
+                              subtitle: T("Profile applied", "已应用方案"), tint: .green)
+    }
+
     @objc private func toggleEnabled() { toggleWithHUD() }
+    @objc private func toggleLightweight() { Settings.shared.lightweightEffects.toggle() }
 
     @objc private func pauseForMinutes(_ sender: NSMenuItem) {
         Settings.shared.pause(for: TimeInterval(sender.tag * 60))
@@ -334,9 +451,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               subtitle: T("Style preset applied", "已切换风格预设"), tint: preset.tint)
     }
 
+    private func menuCandidates(for event: WindowEvent) -> [Effect] {
+        let preview = AssignmentPreview(Settings.shared.assignment(for: event), for: event)
+        guard preview.canPlay else { return [] }
+        if let fixed = preview.fixed { return [fixed] }
+        return preview.shuffle
+    }
+
+    private func menuTitle(for event: WindowEvent) -> String {
+        AssignmentPreview(Settings.shared.assignment(for: event), for: event).title
+    }
+
     @objc private func testCloseEffect() {
-        guard let e = ExitEngine.shared.chooseEffect(for: .close) else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { ExitEngine.shared.preview(e, event: .close) }
+        guard let effect = menuCandidates(for: .close).randomElement() else { return }
+        EffectLibrary.shared.whenReady(effect) { [weak self] ready in
+            guard ready else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                guard self?.menuCandidates(for: .close).contains(where: { $0 === effect }) == true else { return }
+                ExitEngine.shared.preview(effect, event: .close)
+            }
+        }
     }
 
     @objc private func assign(_ sender: NSMenuItem) {
@@ -346,7 +480,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func previewEffect(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String, let e = EffectLibrary.shared.effect(id: id) else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { ExitEngine.shared.preview(e) }
+        EffectLibrary.shared.whenReady(e) { ready in
+            guard ready else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { ExitEngine.shared.preview(e) }
+        }
     }
 
     @objc private func openFolder() { NSWorkspace.shared.open(Paths.userEffects) }
@@ -358,7 +495,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func openSettings(tab: SettingsTab?) {
-        if let tab { navigation.tab = tab }
+        if let tab, tab != navigation.tab {
+            guard ShaderEditingGuard.shared.canProceed() else { return }
+            navigation.tab = tab
+        }
+        releaseWindow?.cancel()
         if settingsWindow == nil {
             let host = NSHostingController(rootView: SettingsView().environmentObject(navigation))
             let w = FolioWindow(contentViewController: host)
@@ -366,8 +507,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             w.titleVisibility = .hidden
             w.titlebarAppearsTransparent = true
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-            w.setContentSize(NSSize(width: 940, height: 640))
-            w.minSize = NSSize(width: 820, height: 540)
+            let screen = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1100, height: 850)
+            let size = NSSize(width: min(1050, max(874, screen.width - 36)),
+                              height: min(776, max(600, screen.height - 32)))
+            host.sizingOptions = []
+            w.minSize = NSSize(width: 874, height: 600)
+            w.setContentSize(size)
             w.isReleasedWhenClosed = false
             w.center()
             settingsWindow = w
@@ -377,27 +522,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-/// Folio's own window. Closing or minimizing it (button, ⌘W, ⌘M) waits a moment while the engine
-/// photographs it, so its effect starts from the real last frame.
+/// Only delay a confirmed close. Native minimization always starts immediately.
 final class FolioWindow: NSWindow {
     private var waiting = false
 
     override func performClose(_ sender: Any?) {
-        hold(.close) { super.performClose(sender) }
-    }
-
-    override func performMiniaturize(_ sender: Any?) {
-        hold(.minimize) { super.performMiniaturize(sender) }
-    }
-
-    private func hold(_ event: WindowEvent, then action: @escaping () -> Void) {
-        guard !waiting else { return }
+        guard !waiting, ShaderEditingGuard.shared.canProceed() else { return }
         waiting = true
-        ExitEngine.shared.prepareOwnWindow(self, for: event) { [weak self] in
+        ExitEngine.shared.prepareOwnWindow(self, for: .close) { [weak self] in
             self?.waiting = false
-            action()
+            self?.closeAfterCapture(sender)
         }
     }
+
+    private func closeAfterCapture(_ sender: Any?) { super.performClose(sender) }
 }
 
 private final class AssignmentBox: NSObject {

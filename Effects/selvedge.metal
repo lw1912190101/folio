@@ -6,6 +6,7 @@
 // @duration 0.68
 // @padding 48
 // @events close, quit, minimize
+// @param rowHeight 5 3..12 0.25 Thread width|纱线宽度
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -21,7 +22,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     if (loc.x < 0.0 || loc.y < 0.0 || loc.y >= H) return float4(0.0);
 
     // 5 pt weft rows so individual woven yarns read crisply at both Retina and thumbnail scales.
-    float rowH = 5.0 * s;
+    float rowH = u.params.x * s;
     float i = floor(loc.y / rowH);
     float fy = fract(loc.y / rowH);
 
@@ -59,7 +60,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     if (col.a <= 0.001) return float4(0.0);
 
     // Dark weft seam between rows, emerging smoothly as the cloth unravels.
-    float distEdgePt = min(fy, 1.0 - fy) * 5.0;
+    float distEdgePt = min(fy, 1.0 - fy) * u.params.x;
     float seam = 1.0 - smoothstep(0.25, 0.65, distEdgePt);
     float seamWeight = smoothstep(0.0, 0.16, t) * mix(0.32, 0.85, smoothstep(xi - 120.0 * s, xi, loc.x));
     col.rgb *= 1.0 - 0.34 * seam * seamWeight;

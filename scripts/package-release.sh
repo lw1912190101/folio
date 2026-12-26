@@ -1,26 +1,22 @@
 #!/bin/bash
 # Packages Folio.app into distributable DMG + ZIP + SHA256SUMS.txt under build/release/.
 #   scripts/package-release.sh
-#   VERSION=1.0.0 ARCH_LABEL=arm64 scripts/package-release.sh
+#   VERSION=1.2.2 scripts/package-release.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.2.0}"
-UNIVERSAL="${UNIVERSAL:-1}" scripts/build-app.sh
+[[ "${BUNDLE_ID:-app.folio.mac}" == app.folio.mac ]] || { echo "Folio releases require app.folio.mac." >&2; exit 1; }
+export VERSION="${VERSION:-$(cat VERSION)}"
+[[ "${ARCH_LABEL:-universal}" == universal && "${UNIVERSAL:-1}" == 1 ]] || { echo "Folio releases must be universal." >&2; exit 1; }
+UNIVERSAL=1 scripts/build-app.sh
 
 APP="build/Folio.app"
+scripts/check-update-identity.sh "$APP"
 OUT="build/release"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-ARCHS=$(lipo -archs "$APP/Contents/MacOS/Folio")
-if [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]; then
-  ARCH_LABEL="${ARCH_LABEL:-universal}"
-else
-  ARCH_LABEL="${ARCH_LABEL:-$(echo "$ARCHS" | tr ' ' '-')}"
-fi
-
-BASE="Folio-${VERSION}-macOS-${ARCH_LABEL}"
+BASE="Folio-${VERSION}-macOS-universal"
 ZIP_PATH="$OUT/${BASE}.zip"
 DMG_PATH="$OUT/${BASE}.dmg"
 

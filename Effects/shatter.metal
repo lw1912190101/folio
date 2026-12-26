@@ -6,6 +6,10 @@
 // @duration 1.05
 // @padding 240
 // @events close, quit, minimize
+// @param density 1 0.5..1.4 0.05 Shard density|碎片密度
+// @param gravity 1 0.45..1.65 0.05 Gravity|重力
+// @param glint 1 0..2 0.05 Glass highlights|玻璃高光
+// @param wind 0 -1..1 0.05 Wind · left to right|风向与风力（左 → 右）
 
 // Jittered grid vertex in pixels. Border vertices stay on the window edge so the
 // shards tessellate the window exactly.
@@ -35,12 +39,16 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     float2 W = windowSize(u);
     float aspect = W.x / W.y;
-    int cols = clamp(int(round(sqrt(24.0 * aspect))), 3, 8);
-    int rows = clamp(int(round(24.0 / float(cols))), 3, 7);
+    // Use identical control values for trajectory inversion and conservative culling.
+    float gravity = 1150.0 * u.params.y;
+    float wind = 120.0 * u.params.w;
+    int cols = clamp(int(round(sqrt(24.0 * u.params.x * aspect))), 3, 8);
+    int rows = clamp(int(round(24.0 * u.params.x / float(cols))), 3, 7);
     float2 cell = W / float2(cols, rows);
     float2 impact = clamp(u.cursor, u.win.xy + 6.0 * s, u.win.xy + W - 6.0 * s);
     float maxDist = length(W);
-    float dur = u.duration;
+    // Keep motion and culling on the same authored clock at every playback speed.
+    const float dur = 1.05;
     const float startT = 0.075;
     float bound = length(cell) * 0.88;
     float bound2 = bound * bound;
@@ -56,15 +64,20 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     // Tight global grid culling.
     float Tmax = max(t - startT, 0.0) * dur;
-    float xReach = Tmax <= 0.0 ? 0.90 * cell.x : (370.0 * s * Tmax + bound + 0.25 * cell.x);
-    float yDrop = Tmax <= 0.0 ? 0.90 * cell.y : (270.0 * s * Tmax + 1150.0 * s * Tmax * Tmax + bound + 0.25 * cell.y);
-    float yRise = Tmax <= 0.0 ? 0.90 * cell.y : (min(540.0 * s * Tmax, 65.0 * s) + bound + 0.25 * cell.y);
-    int i0 = max(0, int(floor((p.x - u.win.x - xReach) / cell.x)));
-    int i1 = min(cols - 1, int(floor((p.x - u.win.x + xReach) / cell.x)));
-    int j0 = max(0, int(floor((p.y - u.win.y - yDrop) / cell.y)));
-    int j1 = min(rows - 1, int(floor((p.y - u.win.y + yRise) / cell.y)));
+    float xReach = Tmax <= 0.0 ? 0.90 * cell.x : ((370.0 + abs(wind)) * s * Tmax + bound + 0.25 * cell.x);
+    float yDrop = Tmax <= 0.0 ? 0.90 * cell.y : (270.0 * s * Tmax + gravity * s * Tmax * Tmax + bound + 0.25 * cell.y);
+    float yRise = Tmax <= 0.0 ? 0.90 * cell.y : (min(540.0 * s * Tmax, 65.0 * s / u.params.y) + bound + 0.25 * cell.y);
+    // The cheap rejection test below measures the displacement of each
+    // cell center. The candidate index interval must use that same origin.
+    float2 centered = p - u.win.xy - 0.5 * cell;
+    int i0 = max(0, int(ceil((centered.x - xReach) / cell.x)));
+    int i1 = min(cols - 1, int(floor((centered.x + xReach) / cell.x)));
+    int j0 = max(0, int(ceil((centered.y - yDrop) / cell.y)));
+    int j1 = min(rows - 1, int(floor((centered.y + yRise) / cell.y)));
     if (i1 < i0 || j1 < j0) return float4(0.0);
 
+    float4 shards = float4(0.0);
+    float endFade = 1.0 - remap01(t, 0.9, 1.0);
     for (int j = j0; j <= j1; j++) {
         for (int i = i0; i <= i1; i++) {
             float2 cid = float2(i, j);
@@ -85,23 +98,23 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
                 float padY = bound + 0.20 * cell.y;
                 if (cDist > length(cell)) {
                     float2 cDir = toCell / cDist;
-                    float vxMin = min(cDir.x * 70.0, cDir.x * 300.0) - 90.0;
-                    float vxMax = max(cDir.x * 70.0, cDir.x * 300.0) + 90.0;
+                    float vxMin = min(cDir.x * 70.0, cDir.x * 300.0) - 90.0 + wind;
+                    float vxMax = max(cDir.x * 70.0, cDir.x * 300.0) + 90.0 + wind;
                     float xLo = cc.x + min(0.0, vxMin * s * Tc) - padX;
                     float xHi = cc.x + max(0.0, vxMax * s * Tc) + padX;
                     if (p.x < xLo || p.x > xHi) continue;
                     float vyMin = min(cDir.y * 70.0, cDir.y * 300.0) - 260.0;
                     float vyMax = max(cDir.y * 70.0, cDir.y * 300.0) - 10.0;
-                    float tMinY = clamp(-vyMin / 2300.0, Tmin, Tc);
-                    float yLo = cc.y + (vyMin * s * tMinY + 1150.0 * s * tMinY * tMinY) - padY;
-                    float yHi = cc.y + max(0.0, vyMax * s * Tc + 1150.0 * s * Tc * Tc) + padY;
+                    float tMinY = clamp(-vyMin / (2.0 * gravity), Tmin, Tc);
+                    float yLo = cc.y + (vyMin * s * tMinY + gravity * s * tMinY * tMinY) - padY;
+                    float yHi = cc.y + max(0.0, vyMax * s * Tc + gravity * s * Tc * Tc) + padY;
                     if (p.y < yLo || p.y > yHi) continue;
                 } else {
-                    float cxReach = 370.0 * s * Tc + padX;
+                    float cxReach = (370.0 + abs(wind)) * s * Tc + padX;
                     if (abs(p.x - cc.x) > cxReach) continue;
-                    float tMinY = clamp(540.0 / 2300.0, Tmin, Tc);
-                    float yLo = cc.y + (-540.0 * s * tMinY + 1150.0 * s * tMinY * tMinY) - padY;
-                    float yHi = cc.y + 270.0 * s * Tc + 1150.0 * s * Tc * Tc + padY;
+                    float tMinY = clamp(540.0 / (2.0 * gravity), Tmin, Tc);
+                    float yLo = cc.y + (-540.0 * s * tMinY + gravity * s * tMinY * tMinY) - padY;
+                    float yHi = cc.y + 270.0 * s * Tc + gravity * s * Tc * Tc + padY;
                     if (p.y < yLo || p.y > yHi) continue;
                 }
             }
@@ -136,8 +149,8 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
                 } else {
                     float2 dir = toP / dist;
                     float2 vel = dir * mix(70.0, 300.0, r.y) * s
-                               + float2((r.z - 0.5) * 140.0, -mix(30.0, 240.0, r.x)) * s;
-                    float2 disp = vel * T + float2(0.0, 1150.0 * s * T * T);
+                               + float2((r.z - 0.5) * 140.0 + wind, -mix(30.0, 240.0, r.x)) * s;
+                    float2 disp = vel * T + float2(0.0, gravity * s * T * T);
                     float2 d = p - (pivot + disp);
                     if (abs(d.x) > bound || abs(d.y) > bound || dot(d, d) > bound2) continue;
                     ang = (r.z - 0.5) * 7.0 * T;
@@ -171,7 +184,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
                 // Glass shading: darker when seen from behind, a glint as it tumbles.
                 float back = flip < 0.0 ? 1.0 : 0.0;
                 col.rgb *= mix(1.0, 0.72 + 0.28 * abs(flip), moving) * (1.0 - 0.18 * back * moving);
-                float glint = pow(max(sin(ang * 1.7 + flip * 2.0 + r.x * 6.0), 0.0), 12.0) * 0.55 * moving;
+                float glint = pow(max(sin(ang * 1.7 + flip * 2.0 + r.x * 6.0), 0.0), 12.0) * 0.55 * moving * u.params.z;
                 col.rgb += float3(glint) * col.a;
                 // Bright rim on moving shards.
                 float rim = (1.0 - smoothstep(0.6 * s, 1.8 * s, edge)) * moving;
@@ -184,10 +197,11 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
                 col.rgb = mix(col.rgb, float3(col.a), clamp((line + halo) * cracked, 0.0, 1.0));
 
                 float fade = 1.0 - remap01(T / dur, 0.45 + 0.25 * r.y, 0.92);
-                fade *= 1.0 - remap01(t, 0.9, 1.0);
-                return col * fade * mix(1.0, edgeFade, moving);
+                // Preserve front-to-back ordering when a fading shard exposes another.
+                shards = over(shards, col * fade * mix(1.0, edgeFade, moving));
+                if (shards.a >= 1.0) return shards * endFade;
             }
         }
     }
-    return float4(0.0);
+    return shards * endFade;
 }

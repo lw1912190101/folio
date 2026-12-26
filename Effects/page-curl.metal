@@ -6,6 +6,7 @@
 // @duration 0.72
 // @padding 32
 // @events close, quit, minimize
+// @param radius 1 0.5..1.5 0.05 Curl radius|卷曲半径
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -20,7 +21,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     float E = smoothstep(0.0, 1.0, t);
     // Curl band width ~1/5 of window width (cylinder radius R = 0.11 * W -> diameter ~0.22 * W).
-    float R = max(W * 0.11, 24.0 * s) * smoothstep(0.0, 0.14, t);
+    float R = max(W * 0.11, 24.0 * s) * u.params.x * smoothstep(0.0, 0.14, t);
     float cx = mix(W, -R * 1.15, E);
 
     // Right of the rolling cylinder: cleanly turned away.

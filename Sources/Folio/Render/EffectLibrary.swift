@@ -19,6 +19,11 @@ struct EffectMeta {
     var requires: String?
     /// Whether the shader actually samples `tex` (built-in open shaders don't, enabling 0 ms open playback).
     var samplesTexture: Bool = true
+    /// Only for authoring and pixel validation. Trust decisions depend on
+    /// the bundled origin and ID, never on claims in shader source.
+    enum DeclaredExit: String { case independent, hybrid }
+    var declaredExit: DeclaredExit?
+    var parameters: [EffectParameter] = []
 
     var displayName: String { Lang.isChinese ? (nameZh ?? name) : name }
     var displayDescription: String? { Lang.isChinese ? (descriptionZh ?? description) : description }
@@ -46,6 +51,12 @@ struct EffectMeta {
                 if value.lowercased() == "screen" { m.padding = nil }
                 else if let v = Double(value) { m.padding = CGFloat(min(max(v, 0), 2000)) }
             case "requires": if !value.isEmpty { m.requires = value }
+            case "exit": m.declaredExit = DeclaredExit(rawValue: value)
+            case "param":
+                if m.parameters.count < 4, let parameter = EffectParameter(value),
+                   !m.parameters.contains(where: { $0.id == parameter.id }) {
+                    m.parameters.append(parameter)
+                }
             case "events":
                 let set = Set(value.split(whereSeparator: { $0 == "," || $0 == " " }).compactMap { WindowEvent(key: String($0)) })
                 if !set.isEmpty { m.events = set }
@@ -88,25 +99,60 @@ final class Effect: Identifiable, ObservableObject {
         self.modified = modified
     }
 
-    /// Consecutive frames over `EffectGuard.frameLimit` (main thread).
-    var slowFrames = 0
+    /// Capture with the pipeline on the main thread before encoding on another queue.
+    lazy var monitor = EffectGuard.Monitor(effect: self)
     /// Hash of the source the current pipeline was built from, so the guard blames that version.
     var sourceHash: String?
+    /// Scan separately from the compiled pipeline. Synced files can keep an old
+    /// timestamp, and a save can trigger FSEvents before its compile completes.
+    fileprivate var indexedHash: String?
     /// Monotonic compile request sequence so stale background compiles never overwrite newer results.
     var compileSequence: UInt64 = 0
     /// Switched off by `EffectGuard`; Settings offers to turn it back on.
     @Published var stoppedByGuard = false
 
     var isReady: Bool { pipeline != nil }
+    /// Deferred shaders can be selected before their first compile completes.
+    var isSelectable: Bool { isReady || (!stoppedByGuard && error == nil) }
+    fileprivate var isCompiling = false
+    fileprivate var selectedUntil: TimeInterval = 0
+    fileprivate var readyCallbacks: [(Bool) -> Void] = []
+    fileprivate weak var library: EffectLibrary?
+    private let previews = NSHashTable<AnyObject>.weakObjects()
+
+    /// A card and a popover can show the same shader. Keep it alive until
+    /// the last visible preview disappears, without retaining SwiftUI views.
+    func display(in preview: AnyObject) {
+        previews.add(preview)
+        library?.request(self)
+    }
+
+    func hide(from preview: AnyObject) {
+        previews.remove(preview)
+        if previews.allObjects.isEmpty { library?.previewReleased.send() }
+    }
+
+    func canEvict(demand: EffectDemand, protected: Set<String>, now: TimeInterval) -> Bool {
+        isReady && !isCompiling && readyCallbacks.isEmpty && error == nil && !stoppedByGuard &&
+        selectedUntil <= now && !protected.contains(id) && previews.allObjects.isEmpty &&
+        demand.priority(id: id, events: meta.events) == .deferred
+    }
+
+    fileprivate func finishCompilation(ready: Bool) {
+        isCompiling = false
+        let callbacks = readyCallbacks
+        readyCallbacks.removeAll()
+        for callback in callbacks { callback(ready) }
+    }
     var isBuiltIn: Bool { origin == .builtIn }
 }
 
-/// Effects Exit switched off because their GPU work hung or crawled, remembered by source hash
+/// Effects Folio switched off because their GPU work hung or crawled, remembered by source hash
 /// so a hung shader doesn't hang the Mac again on the next launch. Editing the file clears it.
 enum EffectGuard {
     private static let key = "disabledEffects"
 
-    /// A single frame slower than this stops the effect (normal frames take a few milliseconds).
+    /// Three consecutive frames over this threshold stop the effect for this session.
     static let frameLimit: Double = 0.25
 
     static func hash(_ source: String) -> String {
@@ -132,27 +178,44 @@ enum EffectGuard {
         UserDefaults.standard.set(all, forKey: key)
     }
 
-    /// Watches one frame of an effect and switches the effect off when its own GPU work hangs or
-    /// faults, or keeps crawling. One slow frame can be another app hogging the GPU, so slow
-    /// frames only count after a few in a row; frames lost to someone else's GPU crash never count.
-    static func watch(_ cb: MTLCommandBuffer, effect: Effect) {
-        let expectedHash = effect.sourceHash
-        cb.addCompletedHandler { cb in
-            let seconds = cb.gpuEndTime - cb.gpuStartTime
-            let code = (cb.error as NSError?).flatMap { MTLCommandBufferError.Code(rawValue: UInt($0.code)) }
-            let fatal = cb.status == .error && (code == .timeout || code == .pageFault)
-            let slow = cb.status == .completed && seconds > frameLimit
-            DispatchQueue.main.async {
-                // Ignore stale GPU callbacks from an earlier compiled revision of this shader.
-                guard effect.sourceHash == expectedHash else { return }
-                if fatal {
-                    EffectLibrary.shared.disable(effect, persist: true, reason: T(
-                        "Folio switched it off: the GPU gave up on it (\(cb.error?.localizedDescription ?? "timeout")).",
-                        "Folio 已停用它：GPU 处理它时出错（\(cb.error?.localizedDescription ?? "超时")）。"))
-                } else if cb.status == .completed {
-                    effect.slowFrames = slow ? effect.slowFrames + 1 : 0
-                    // Crawling can be the machine's fault (another app, thermal limits): this session only.
-                    if effect.slowFrames >= 3 {
+    /// A fresh monitor belongs to each compiled pipeline. Render queues only touch the monitor,
+    /// never the mutable Effect. Healthy frames update their streak on the Metal callback queue.
+    final class Monitor {
+        private weak var effect: Effect?
+        private let lock = NSLock()
+        private var slowFrames = 0
+
+        init(effect: Effect) { self.effect = effect }
+
+        func recordFrame(seconds: Double) -> Bool {
+            lock.withLock {
+                slowFrames = seconds > frameLimit ? slowFrames + 1 : 0
+                return slowFrames == 3
+            }
+        }
+
+        func watch(_ cb: MTLCommandBuffer) {
+            cb.addCompletedHandler { [self] cb in
+                let seconds = cb.gpuEndTime - cb.gpuStartTime
+                let failure: NSError?
+                if cb.status == .completed {
+                    guard recordFrame(seconds: seconds) else { return }
+                    failure = nil
+                } else {
+                    // Ignore frames lost to another app's GPU crash.
+                    guard cb.status == .error, let error = cb.error as NSError?,
+                          let raw = UInt(exactly: error.code),
+                          let code = MTLCommandBufferError.Code(rawValue: raw),
+                          code == .timeout || code == .pageFault else { return }
+                    failure = error
+                }
+                DispatchQueue.main.async { [self] in
+                    guard let effect, effect.monitor === self else { return }
+                    if let failure {
+                        EffectLibrary.shared.disable(effect, persist: true, reason: T(
+                            "Folio switched it off: the GPU gave up on it (\(failure.localizedDescription)).",
+                            "Folio 已停用它：GPU 处理它时出错（\(failure.localizedDescription)）。"))
+                    } else {
                         EffectLibrary.shared.disable(effect, persist: false, reason: T(
                             String(format: "Folio switched it off: frames took %.0f ms on the GPU.", seconds * 1000),
                             String(format: "Folio 已停用它：每帧在 GPU 上要花 %.0f 毫秒。", seconds * 1000)))
@@ -160,6 +223,11 @@ enum EffectGuard {
                 }
             }
         }
+    }
+
+    /// For callers that both capture and encode on the main thread.
+    static func watch(_ cb: MTLCommandBuffer, effect: Effect) {
+        effect.monitor.watch(cb)
     }
 }
 
@@ -169,37 +237,153 @@ final class EffectLibrary: ObservableObject {
 
     @Published private(set) var effects: [Effect] = []
     let device: MTLDevice
-    private let compileQueue = DispatchQueue(label: "folio.compile", qos: .userInitiated, attributes: .concurrent)
-    private let compileLimit = DispatchSemaphore(value: max(2, min(ProcessInfo.processInfo.activeProcessorCount - 1, 6)))
+    private let compileQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "folio.compile"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = max(2, min(ProcessInfo.processInfo.activeProcessorCount - 1, 6))
+        return queue
+    }()
+    private let shaderCache: ShaderCache
     private let preludeLock = NSLock()
     private var prelude: String = ""
     private var stream: FSEventStreamRef?
+    private var demandSubscription: AnyCancellable?
+    let previewReleased = PassthroughSubject<Void, Never>()
+    private var benchmarkCount = 0
 
     private func currentPrelude() -> String { preludeLock.withLock { prelude } }
     private func setPrelude(_ value: String) { preludeLock.withLock { prelude = value } }
 
-    private init() {
+    private let userDirectory: URL?
+    private var userEffects: URL { userDirectory ?? Paths.userEffects }
+
+    init(userDirectory: URL? = nil) {
+        self.userDirectory = userDirectory
         guard let dev = MTLCreateSystemDefaultDevice() else { fatalError("Metal is not available") }
         device = dev
+        shaderCache = ShaderCache(device: dev)
     }
 
     func effect(id: String) -> Effect? { effects.first { $0.id == id } }
+
+    /// Menus and the picker use metadata, including compatible cold effects.
+    /// The window engine continues to accept compiled pipelines only.
+    func selectableEffects(for event: WindowEvent, excluding excluded: Set<String> = []) -> [Effect] {
+        effects.filter { $0.isSelectable && $0.meta.events.contains(event) && !excluded.contains($0.id) }
+    }
 
     func readyEffects(for event: WindowEvent) -> [Effect] {
         effects.filter { $0.isReady && $0.meta.events.contains(event) }
     }
 
+    /// An empty pool means no animation for this event, in previews and at runtime.
+    func shuffleCandidates(for event: WindowEvent, excluding excluded: Set<String>) -> [Effect] {
+        readyEffects(for: event).filter { !excluded.contains($0.id) }
+    }
+
     // MARK: Loading
 
-    /// Loads all effects and compiles them in parallel across CPU cores.
-    /// `priorityIDs` are compiled first so currently active effects are ready in milliseconds.
-    func loadAll(synchronously: Bool = false, priorityIDs: Set<String> = []) {
+    @Published private(set) var overrides: [EffectOverride] = []
+
+    private func preferredSources() -> [(files: [URL], origin: EffectOrigin)] {
+        let users = metalFiles(in: userEffects)
+        let matches = EffectOverride.inspect(user: users, bundled: Paths.builtInEffects)
+        if matches != overrides { overrides = matches }
+        let useBundle = Set(matches.filter(\.usesBuiltIn).map(\.id))
+        let active = users.filter { !useBundle.contains($0.deletingPathExtension().lastPathComponent) }
+        return [(active, .user), (metalFiles(in: Paths.builtInEffects), .builtIn)]
+    }
+
+    func selectSource(_ choice: EffectOverride.Choice, for id: String) {
+        EffectOverride.set(choice, id: id)
+        rescan()
+    }
+
+    /// Keep all metadata available for menus. Only compile assigned effects
+    /// and eligible shuffle candidates until a user requests a preview.
+    func loadForStartup(full: Bool, settings: Settings = .shared) {
+        demandSubscription = nil
+        loadAll(demand: full ? nil : EffectDemand(settings: settings))
+        // Keep listening after the initial full health check, too. A later
+        // studio close can evict dormant pipelines for the rest of this launch.
+        demandSubscription = Publishers.CombineLatest4(settings.$enabled, settings.$assignments,
+                                                       settings.$appOverrides, settings.$shuffleExcluded)
+            .combineLatest(settings.$excludedApps)
+            .map { values, ignored in
+                EffectDemand(enabled: values.0, assignments: values.1, overrides: values.2,
+                             shuffleExcluded: values.3, excludedApps: ignored)
+            }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak settings] active in
+                // Profile changes publish multiple fields in one transaction.
+                // Ignore intermediate combinations of old and new shuffle pools.
+                guard let self, let settings, active == EffectDemand(settings: settings) else { return }
+                for effect in effects where active.priority(id: effect.id, events: effect.meta.events) != .deferred {
+                    request(effect)
+                }
+            }
+    }
+
+    func requestAll() {
+        for effect in effects { request(effect) }
+    }
+
+    func beginBenchmark() { benchmarkCount += 1 }
+
+    func endBenchmark() {
+        benchmarkCount = max(0, benchmarkCount - 1)
+        if benchmarkCount == 0 { previewReleased.send() }
+    }
+
+    fileprivate func request(_ effect: Effect) {
+        guard !effect.isReady, effect.isSelectable, !effect.isCompiling,
+              self.effect(id: effect.id) === effect else { return }
+        compile(effect)
+    }
+
+    /// Menu clicks can arrive during first-time compilation. Join the existing
+    /// request and never preview a stale shader if its file is removed meanwhile.
+    func whenReady(_ effect: Effect, completion: @escaping (Bool) -> Void) {
+        guard self.effect(id: effect.id) === effect, effect.isSelectable else { completion(false); return }
+        // The menu schedules playback just after it closes.
+        let deliver: (Bool) -> Void = { [weak effect] ready in
+            if ready { effect?.selectedUntil = ProcessInfo.processInfo.systemUptime + 1 }
+            completion(ready)
+        }
+        if effect.isReady && !effect.isCompiling { deliver(true); return }
+        effect.readyCallbacks.append(deliver)
+        request(effect)
+    }
+
+    @MainActor
+    func trimUnusedPipelines() {
+        var keep = ExitEngine.shared.overlay.activeEffectIDs
+        if let editingID = ShaderEditingGuard.shared.editingID { keep.insert(editingID) }
+        trimUnusedPipelines(demand: EffectDemand(settings: .shared), protected: keep)
+    }
+
+    func trimUnusedPipelines(demand: EffectDemand, protected: Set<String>,
+                             now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard benchmarkCount == 0 else { return }
+        var changed = false
+        for effect in effects where effect.canEvict(demand: demand, protected: protected, now: now) {
+            effect.pipeline = nil
+            changed = true
+        }
+        if changed { objectWillChange.send() }
+    }
+
+    /// Omitting demand preserves complete CLI and installation health checks.
+    func loadAll(synchronously: Bool = false, demand: EffectDemand? = nil) {
         let loadedPrelude = (try? String(contentsOf: Paths.builtInEffects.appendingPathComponent("prelude.metal"), encoding: .utf8)) ?? ""
         setPrelude(loadedPrelude)
         var list: [(effect: Effect, source: String)] = []
         var seen = Set<String>()
-        for (dir, origin) in Self.folders {
-            for url in metalFiles(in: dir) {
+        for (files, origin) in preferredSources() {
+            for url in files {
                 let id = url.deletingPathExtension().lastPathComponent
                 guard !seen.contains(id) else { continue }
                 seen.insert(id)
@@ -207,6 +391,8 @@ final class EffectLibrary: ObservableObject {
                 let e = Effect(id: id, url: url, origin: origin,
                                meta: EffectMeta.parse(source: src, fallbackName: id),
                                modified: modificationDate(url))
+                e.library = self
+                if origin == .user { e.indexedHash = EffectGuard.hash(src) }
                 list.append((e, src))
             }
         }
@@ -219,32 +405,35 @@ final class EffectLibrary: ObservableObject {
             DispatchQueue.concurrentPerform(iterations: list.count) { idx in
                 let item = list[idx]
                 let res = self.checked(source: item.source, id: item.effect.id,
-                                       fileName: item.effect.url.lastPathComponent, prelude: loadedPrelude)
+                                       fileName: item.effect.url.lastPathComponent, prelude: loadedPrelude,
+                                       origin: item.effect.origin, metadata: item.effect.meta)
                 resultsLock.withLock { results[idx] = res }
             }
             for (idx, item) in list.enumerated() {
                 if let res = results[idx] {
-                    applyResult(res, meta: item.effect.meta, to: item.effect, expectedSeq: nil)
+                    applyResult(res, meta: item.effect.meta, to: item.effect)
                 }
             }
             objectWillChange.send()
             return
         }
 
-        // Priority-order background compilation: active effects first, then remaining shaders in parallel.
-        let ordered = list.sorted { a, b in
-            let pa = priorityIDs.contains(a.effect.id)
-            let pb = priorityIDs.contains(b.effect.id)
-            return pa && !pb
+        var requests = list
+        if let demand {
+            func priority(_ effect: Effect) -> EffectDemand.Priority {
+                demand.priority(id: effect.id, events: effect.meta.events)
+            }
+            requests = list.filter { priority($0.effect) != .deferred }
+                .sorted { priority($0.effect) < priority($1.effect) }
         }
-        for item in ordered {
-            compile(item.effect, source: item.source, preludeSnapshot: loadedPrelude, synchronously: false)
+        for item in requests {
+            compile(item.effect, source: item.source, preludeSnapshot: loadedPrelude, metadata: item.effect.meta)
         }
     }
 
     /// Effect folders, highest priority first.
-    private static var folders: [(URL, EffectOrigin)] {
-        [(Paths.userEffects, .user), (Paths.builtInEffects, .builtIn)]
+    private var folders: [(URL, EffectOrigin)] {
+        [(userEffects, .user), (Paths.builtInEffects, .builtIn)]
     }
 
     private static func sorted(_ list: [Effect]) -> [Effect] {
@@ -277,21 +466,42 @@ final class EffectLibrary: ObservableObject {
         var sourceHash: String?
     }
 
-    /// Compiles raw effect source using an immutable prelude snapshot.
-    func compile(source: String, fileName: String, prelude: String? = nil) -> CompileResult {
+    private func descriptor(for library: MTLLibrary) -> MTLRenderPipelineDescriptor? {
+        guard let vertex = library.makeFunction(name: "exit_vertex"),
+              let fragment = library.makeFunction(name: "exit_fragment") else { return nil }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertex
+        descriptor.fragmentFunction = fragment
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        return descriptor
+    }
+
+    /// Detached validation and previews always compile the supplied source. Only a checked
+    /// built-in may use a bundle library, keyed by exactly the bytes compiled by the build script.
+    func compile(source: String, fileName: String, prelude: String? = nil, origin: EffectOrigin? = nil) -> CompileResult {
         let pre = prelude ?? currentPrelude()
         let full = pre + "\n#line 1 \"\(fileName)\"\n" + source
+        if origin == .builtIn, let url = ShaderCache.builtInURL(source: full),
+           let library = try? device.makeLibrary(URL: url),
+           let desc = descriptor(for: library),
+           let ps = try? device.makeRenderPipelineState(descriptor: desc) {
+            return CompileResult(pipeline: ps, error: nil)
+        }
         do {
-            let opts = MTLCompileOptions()
-            let lib = try device.makeLibrary(source: full, options: opts)
-            guard let vfn = lib.makeFunction(name: "exit_vertex"),
-                  let ffn = lib.makeFunction(name: "exit_fragment") else {
+            let library = try device.makeLibrary(source: full, options: MTLCompileOptions())
+            guard let desc = descriptor(for: library) else {
                 return CompileResult(pipeline: nil, error: "Missing entry points (did the file define `effect`?)")
             }
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vfn
-            desc.fragmentFunction = ffn
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            // Keep command-line checks with --effects-dir isolated from the app's disk cache.
+            if origin == .user, userDirectory == nil, Paths.effectsDirOverride == nil {
+                let url = shaderCache.archiveURL(source: full)
+                if let ps = shaderCache.load(desc, from: url) {
+                    return CompileResult(pipeline: ps, error: nil)
+                }
+                let ps = try device.makeRenderPipelineState(descriptor: desc)
+                shaderCache.store(desc, at: url)
+                return CompileResult(pipeline: ps, error: nil)
+            }
             let ps = try device.makeRenderPipelineState(descriptor: desc)
             return CompileResult(pipeline: ps, error: nil)
         } catch {
@@ -310,25 +520,43 @@ final class EffectLibrary: ObservableObject {
     /// Compiles source that isn't in the library on the compile queue.
     func compileDetached(source: String, fileName: String, completion: @escaping (CompileResult) -> Void) {
         let pre = currentPrelude()
-        compileQueue.async { [weak self] in
+        compileQueue.addOperation { [weak self] in
             guard let self else { return }
-            self.compileLimit.wait()
-            defer { self.compileLimit.signal() }
             let result = self.checked(source: source, id: (fileName as NSString).deletingPathExtension, fileName: fileName, prelude: pre)
             DispatchQueue.main.async { completion(result) }
         }
     }
 
+    /// A historical runtime guard must stay in force. Verify only the bundled
+    /// source and entry points, without exposing a pipeline, creating a render
+    /// command, changing an Effect or accessing the user's guard preferences.
+    func verifyBundledForUpdate(_ resource: StartupHealth.BundledResource, completion: @escaping (Bool) -> Void) {
+        compileQueue.addOperation { [self] in
+            let success = autoreleasepool { () -> Bool in
+                guard let source = try? String(contentsOf: resource.source, encoding: .utf8),
+                      let prelude = try? String(contentsOf: resource.prelude, encoding: .utf8),
+                      !source.isEmpty, !prelude.isEmpty else { return false }
+                let name = resource.source.lastPathComponent
+                let meta = EffectMeta.parse(source: source, fallbackName: name)
+                if let need = meta.requires, !AppVersion.satisfies(need) { return false }
+                return compile(source: source, fileName: name, prelude: prelude).pipeline != nil
+            }
+            DispatchQueue.main.async { completion(success) }
+        }
+    }
+
     /// Compiles unless the effect needs a newer Folio or was switched off for hanging the GPU.
-    private func checked(source: String, id: String, fileName: String, prelude: String) -> CompileResult {
+    private func checked(source: String, id: String, fileName: String, prelude: String,
+                         origin: EffectOrigin? = nil, metadata: EffectMeta? = nil) -> CompileResult {
         let hash = EffectGuard.hash(source)
-        if let need = EffectMeta.parse(source: source, fallbackName: id).requires, !AppVersion.satisfies(need) {
+        let meta = metadata ?? EffectMeta.parse(source: source, fallbackName: id)
+        if let need = meta.requires, !AppVersion.satisfies(need) {
             return CompileResult(pipeline: nil, error: T("Needs Folio \(need) or later.", "需要 Folio \(need) 或更新版本。"), sourceHash: hash)
         }
         if let why = EffectGuard.reason(id: id, source: source) {
             return CompileResult(pipeline: nil, error: why, guarded: true, sourceHash: hash)
         }
-        var result = compile(source: source, fileName: fileName, prelude: prelude)
+        var result = compile(source: source, fileName: fileName, prelude: prelude, origin: origin)
         result.sourceHash = hash
         return result
     }
@@ -348,49 +576,64 @@ final class EffectLibrary: ObservableObject {
     /// "Turn Back On" for an effect the guard stopped.
     func reenable(_ effect: Effect) {
         EffectGuard.forget(id: effect.id)
-        effect.slowFrames = 0
         effect.stoppedByGuard = false
         compile(effect)
     }
 
-    private func applyResult(_ result: CompileResult, meta: EffectMeta, to effect: Effect, expectedSeq: UInt64?) {
-        if let expectedSeq, effect.compileSequence != expectedSeq { return }
+    private func applyResult(_ result: CompileResult, meta: EffectMeta, to effect: Effect) {
         effect.meta = meta
         effect.sourceHash = result.sourceHash
         effect.stoppedByGuard = result.guarded
-        effect.slowFrames = 0
+        effect.monitor = EffectGuard.Monitor(effect: effect)
         effect.pipeline = result.pipeline
         effect.error = result.error
         if result.pipeline != nil { effect.revision += 1 }
         if let err = result.error { log.error("compile \(effect.id, privacy: .public): \(err, privacy: .public)") }
     }
 
-    func compile(_ effect: Effect, source preloadedSource: String? = nil, preludeSnapshot: String? = nil, synchronously: Bool = false) {
+    func compile(_ effect: Effect, source preloadedSource: String? = nil, preludeSnapshot: String? = nil,
+                 metadata: EffectMeta? = nil, synchronously: Bool = false,
+                 savedFile: ShaderFile? = nil, completion: ((Bool) -> Void)? = nil) {
         let url = effect.url
         let pre = preludeSnapshot ?? currentPrelude()
         effect.compileSequence &+= 1
+        effect.isCompiling = true
         let seq = effect.compileSequence
         let work = { [weak self] in
             guard let self else { return }
-            if !synchronously { self.compileLimit.wait() }
-            defer { if !synchronously { self.compileLimit.signal() } }
             let src = preloadedSource ?? ((try? String(contentsOf: url, encoding: .utf8)) ?? "")
-            let meta = EffectMeta.parse(source: src, fallbackName: effect.id)
-            let result = self.checked(source: src, id: effect.id, fileName: url.lastPathComponent, prelude: pre)
+            let meta = metadata ?? EffectMeta.parse(source: src, fallbackName: effect.id)
+            let result = self.checked(source: src, id: effect.id, fileName: url.lastPathComponent,
+                                      prelude: pre, origin: effect.origin, metadata: meta)
             let apply = {
-                self.applyResult(result, meta: meta, to: effect, expectedSeq: seq)
+                guard effect.compileSequence == seq, self.effect(id: effect.id) === effect else {
+                    if effect.compileSequence == seq { effect.finishCompilation(ready: false) }
+                    completion?(false)
+                    return
+                }
+                // The disk may have changed during compilation, before FSEvents
+                // could supersede the request. Do not publish that stale pipeline.
+                if let savedFile, (try? savedFile.check()) == nil {
+                    self.rescan()
+                    if effect.compileSequence == seq { effect.finishCompilation(ready: false) }
+                    completion?(false)
+                    return
+                }
+                self.applyResult(result, meta: meta, to: effect)
+                effect.finishCompilation(ready: effect.isReady)
                 self.objectWillChange.send()
+                completion?(true)
             }
             if synchronously { apply() } else { DispatchQueue.main.async(execute: apply) }
         }
-        if synchronously { work() } else { compileQueue.async(execute: work) }
+        if synchronously { work() } else { compileQueue.addOperation { work() } }
     }
 
     // MARK: Hot reload
 
     func startWatching() {
         guard stream == nil else { return }
-        let paths = Self.folders.map { $0.0.path } as CFArray
+        let paths = folders.map { $0.0.path } as CFArray
         var ctx = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
                                        retain: nil, release: nil, copyDescription: nil)
         let callback: FSEventStreamCallback = { _, info, _, _, _, _ in
@@ -414,8 +657,8 @@ final class EffectLibrary: ObservableObject {
         if newPrelude != existingPrelude { loadAll(); return }
 
         var desired: [String: (url: URL, origin: EffectOrigin)] = [:]
-        for (dir, origin) in Self.folders.reversed() {   // lowest priority first, so higher ones win
-            for url in metalFiles(in: dir) {
+        for (files, origin) in preferredSources().reversed() {   // lowest priority first, so higher ones win
+            for url in files {
                 desired[url.deletingPathExtension().lastPathComponent] = (url, origin)
             }
         }
@@ -428,10 +671,17 @@ final class EffectLibrary: ObservableObject {
         for (id, spec) in desired {
             if let existing = known[id], existing.url == spec.url && existing.origin == spec.origin {
                 let mod = modificationDate(spec.url)
-                if mod != existing.modified {
-                    existing.modified = mod
+                if spec.origin == .user {
+                    let src = (try? String(contentsOf: spec.url, encoding: .utf8)) ?? ""
+                    let hash = EffectGuard.hash(src)
+                    if hash != existing.indexedHash {
+                        existing.indexedHash = hash
+                        toCompile.append(existing)
+                    }
+                } else if mod != existing.modified {
                     toCompile.append(existing)
                 }
+                existing.modified = mod
                 nextList.append(existing)
             } else {
                 listChanged = true
@@ -439,6 +689,8 @@ final class EffectLibrary: ObservableObject {
                 let e = Effect(id: id, url: spec.url, origin: spec.origin,
                                meta: EffectMeta.parse(source: src, fallbackName: id),
                                modified: modificationDate(spec.url))
+                e.library = self
+                if spec.origin == .user { e.indexedHash = EffectGuard.hash(src) }
                 nextList.append(e)
                 toCompile.append(e)
             }
@@ -485,7 +737,7 @@ final class EffectLibrary: ObservableObject {
     @discardableResult
     func duplicateToUserFolder(_ effect: Effect, newID: String? = nil) -> URL? {
         let id = newID ?? effect.id
-        let dest = Paths.userEffects.appendingPathComponent("\(id).metal")
+        let dest = userEffects.appendingPathComponent("\(id).metal")
         if !FileManager.default.fileExists(atPath: dest.path) {
             do {
                 try FileManager.default.copyItem(at: effect.url, to: dest)
@@ -494,22 +746,48 @@ final class EffectLibrary: ObservableObject {
                 return nil
             }
         }
+        if FileManager.default.fileExists(atPath: Paths.builtInEffects.appendingPathComponent(dest.lastPathComponent).path) {
+            EffectOverride.set(.mine, id: id)
+        }
         rescan()
         return dest
     }
 
-    /// Writes new effect source into the user folder.
+    /// Record the new file timestamp before yielding to FSEvents. The editor can then preview
+    /// the saved pipeline exactly once, unless another edit supersedes this compilation.
+    func save(_ effect: Effect, source: String, replacing original: ShaderFile,
+              completion: @escaping (Bool) -> Void) throws -> ShaderFile {
+        guard effect.origin == .user, original.url.standardizedFileURL == effect.url.standardizedFileURL,
+              self.effect(id: effect.id) === effect else { throw ShaderFile.Conflict.replaced }
+        let saved = try original.replacing(with: source)
+        // The original URL may still hold a prefetched timestamp from directory enumeration.
+        var url = effect.url
+        url.removeCachedResourceValue(forKey: .contentModificationDateKey)
+        effect.modified = modificationDate(url)
+        effect.indexedHash = EffectGuard.hash(source)
+        compile(effect, source: source, savedFile: saved, completion: completion)
+        return saved
+    }
+
+    /// Writes a new file, retaining the original ID when importing a deliberate override.
+    func createUserEffect(id: String, source: String) throws -> URL {
+        let dest = userEffects.appendingPathComponent("\(id).metal")
+        try ShaderFile.create(source, at: dest)
+        if FileManager.default.fileExists(atPath: Paths.builtInEffects.appendingPathComponent(dest.lastPathComponent).path) {
+            EffectOverride.set(.mine, id: id)
+        }
+        rescan()
+        return dest
+    }
+
     @discardableResult
     func saveUserEffect(id: String, source: String) -> URL? {
-        let dest = Paths.userEffects.appendingPathComponent("\(id).metal")
         do {
-            try source.write(to: dest, atomically: true, encoding: .utf8)
+            return try createUserEffect(id: id, source: source)
         } catch {
             log.error("save effect failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
-        rescan()
-        return dest
     }
 
     func uniqueUserID(base: String) -> String {
@@ -518,7 +796,7 @@ final class EffectLibrary: ObservableObject {
         let root = slug.isEmpty ? "effect" : String(slug.prefix(40))
         var id = root
         var n = 2
-        while FileManager.default.fileExists(atPath: Paths.userEffects.appendingPathComponent("\(id).metal").path)
+        while FileManager.default.fileExists(atPath: userEffects.appendingPathComponent("\(id).metal").path)
                 || effects.contains(where: { $0.id == id }) {
             id = "\(root)-\(n)"; n += 1
         }

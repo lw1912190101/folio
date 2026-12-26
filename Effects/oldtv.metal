@@ -6,9 +6,12 @@
 // @duration 0.62
 // @padding 120
 // @events close, quit, minimize
+// @param lineWidth 1 0.5..2.5 0.05 Scan line thickness|亮线粗细
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
+    if (t <= 0.0) return sampleWindow(tex, u, p);
+    if (t >= 1.0) return float4(0.0);
     float2 c = windowCenter(u);
     float2 hs = windowSize(u) * 0.5;
     float px = u.scale;
@@ -16,7 +19,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     // Phase 1: squash vertically. Phase 2: squash horizontally. Phase 3: dot fades.
     float sy = 1.0 - easeInCubic(remap01(t, 0.0, 0.40));
     float sx = 1.0 - easeInQuad(remap01(t, 0.40, 0.74));
-    float lineH = 1.2 * px;
+    float lineH = 1.2 * px * u.params.x;
     float halfH = max(hs.y * sy, lineH);
     float halfW = max(hs.x * sx, 1.5 * px) * (1.0 + 0.06 * remap01(t, 0.15, 0.40));
 

@@ -6,6 +6,7 @@
 // @duration 0.75
 // @padding 90
 // @events close, quit, minimize
+// @param twist 1 0..2 0.05 Spiral twist|旋转幅度
 
 // Final radius of a point that started at radius r0 (near points collapse first).
 inline float vacuum_r(float r0, float t, float Rmax) {
@@ -23,6 +24,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
     float s = u.scale;
     if (t <= 0.0) return sampleWindow(tex, u, p);
+    if (t >= 1.0) return float4(0.0);
 
     float2 W = windowSize(u);
     float2 C = clamp(u.cursor, u.win.xy, u.win.xy + W);
@@ -31,6 +33,10 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
 
     float2 d = p - C;
     float r = length(d);
+    // Motion starts at t = 0.5 * r / Rmax. Ahead of that front r0 == r
+    // and the late flash is still zero. Use explicit LOD in this varying branch.
+    if (t < 0.5 && r >= 2.0 * t * Rmax) return sampleWindowSharp(tex, u, p);
+
     float4 col = float4(0.0);
 
     if (vacuum_r(Rmax, t, Rmax) >= r) {
@@ -42,7 +48,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
         }
         float r0 = 0.5 * (lo + hi);
         float E = vacuum_E(r0, t, Rmax);
-        float swirl = (fract(u.seed * 3.7) > 0.5 ? 1.0 : -1.0) * 1.6 * E * E;
+        float swirl = (fract(u.seed * 3.7) > 0.5 ? 1.0 : -1.0) * 1.6 * u.params.x * E * E;
         float a = atan2(d.y, d.x) - swirl;
         float2 src = C + r0 * float2(cos(a), sin(a));
         // Explicit LOD: this branch is non-uniform, so implicit derivatives are unreliable.

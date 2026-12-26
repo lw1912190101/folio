@@ -11,6 +11,50 @@ enum Assignment: Codable, Hashable {
     var effectID: String? { if case .effect(let id) = self { return id } else { return nil } }
 }
 
+/// One app's choices. An absent event inherits the current global assignment,
+/// including any changes applied later through a style preset.
+struct AppRule: Codable, Equatable {
+    var open: Assignment?
+    var close: Assignment?
+    var quit: Assignment?
+    var minimize: Assignment?
+
+    subscript(_ event: WindowEvent) -> Assignment? {
+        get {
+            switch event {
+            case .open: open
+            case .close: close
+            case .quit: quit
+            case .minimize: minimize
+            }
+        }
+        set {
+            switch event {
+            case .open: open = newValue
+            case .close: close = newValue
+            case .quit: quit = newValue
+            case .minimize: minimize = newValue
+            }
+        }
+    }
+
+    var effectIDs: [String] { WindowEvent.allCases.compactMap { self[$0]?.effectID } }
+
+    /// Older versions used one assignment for every exit event, never for opening.
+    static func legacy(_ exit: Assignment) -> Self {
+        AppRule(close: exit, quit: exit, minimize: exit)
+    }
+
+    /// Only export an override to older readers if it covers all three exit events.
+    var legacyExit: Assignment? { close == quit && close == minimize ? close : nil }
+}
+
+extension EffectMeta {
+    func playbackDuration(speed: Double) -> Double {
+        max(0.1, duration / max(0.1, speed))
+    }
+}
+
 /// Curated one-click style profiles combining speed, assignments, and shuffle pools.
 enum StylePreset: String, CaseIterable, Identifiable {
     case tactile, cyberpunk, vivid, allRandom
@@ -27,10 +71,10 @@ enum StylePreset: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .tactile: T("1.1× · Selvedge, Origami, Bookfall & Gilded Edge", "1.1× · 抽纬、折纸、书页落下与描金")
-        case .cyberpunk: T("1.0× · Glitch, ASCII, Warp & Neon Scan", "1.0× · 故障、字符、跃迁与霓虹扫描")
-        case .vivid: T("1.0× · Shatter, Confetti, Water Ripple & Sparkle", "1.0× · 碎裂、彩纸、水波与星光")
-        case .allRandom: T("1.0× · Rotate all built-in & custom effects", "1.0× · 全部内置与自定义特效随机轮换")
+        case .tactile: T("Selvedge, Origami, Bookfall & Gilded Edge", "抽纬、折纸、书页落下与描金")
+        case .cyberpunk: T("Glitch, ASCII, Warp & Neon Scan", "故障、字符、跃迁与霓虹扫描")
+        case .vivid: T("Shatter, Confetti, Water Ripple & Sparkle", "碎裂、彩纸、水波与星光")
+        case .allRandom: T("Rotate all built-in & custom effects", "全部内置与自定义特效随机轮换")
         }
     }
 
@@ -52,36 +96,43 @@ enum StylePreset: String, CaseIterable, Identifiable {
         }
     }
 
+    var recommendedSpeed: Double { self == .tactile ? 1.1 : 1.0 }
+
     func apply(to settings: Settings, library: EffectLibrary = .shared) {
+        if settings.usePresetSpeed { settings.speed = recommendedSpeed }
         let allIDs = Set(library.effects.map(\.id))
         switch self {
         case .tactile:
             let keep: Set<String> = ["selvedge", "origami-fold", "bookfall", "drypoint", "marquetry", "plumb", "piano-fall", "sticker-peel", "gilded-edge", "register"]
             settings.shuffleExcluded = allIDs.subtracting(keep)
-            settings.assignments = [.close: .random, .quit: .effect("bookfall"), .open: .effect("gilded-edge"), .minimize: .effect("plumb")]
-            settings.speed = 1.1
+            settings.assignments = [.close: .random, .quit: .effect("bookfall"), .open: .effect("gilded-edge"), .minimize: .off]
         case .cyberpunk:
             let keep: Set<String> = ["glitch", "ascii", "warp-speed", "black-hole", "pixel-dissolve", "radar-scan"]
             settings.shuffleExcluded = allIDs.subtracting(keep)
-            settings.assignments = [.close: .random, .quit: .effect("black-hole"), .open: .effect("radar-scan"), .minimize: .effect("warp-speed")]
-            settings.speed = 1.0
+            settings.assignments = [.close: .random, .quit: .effect("black-hole"), .open: .effect("radar-scan"), .minimize: .off]
         case .vivid:
             let keep: Set<String> = ["confetti", "petal-breeze", "fireflies", "shatter", "burn", "dust", "melt", "ripple-vanish", "vacuum", "sparkle", "bloom"]
             settings.shuffleExcluded = allIDs.subtracting(keep)
-            settings.assignments = [.close: .random, .quit: .effect("confetti"), .open: .effect("sparkle"), .minimize: .effect("vacuum")]
-            settings.speed = 1.0
+            settings.assignments = [.close: .random, .quit: .effect("confetti"), .open: .effect("sparkle"), .minimize: .off]
         case .allRandom:
             settings.shuffleExcluded = []
             settings.assignments = [.close: .random, .quit: .random, .open: .random, .minimize: .off]
-            settings.speed = 1.0
         }
     }
 }
 
 /// Serializable backup snapshot of user preferences.
 struct SettingsBackup: Codable {
-    var version: Int = 1
+    static let currentVersion = 5
+    static let sizeLimit = 4 * 1024 * 1024
+    var version: Int = currentVersion
+    var profiles: [MotionProfile]?
+    var performanceMode: PerformanceMode?
     var speed: Double
+    var eventSpeeds: [WindowEvent: Double]?
+    var favoriteEffects: Set<String>?
+    var lightweightEffects: Bool?
+    var usePresetSpeed: Bool?
     var preciseCapture: Bool
     var refreshFocused: Bool
     var minWindowSize: Double
@@ -95,13 +146,66 @@ struct SettingsBackup: Codable {
     var shuffleExcluded: Set<String>
     var excludedApps: [String]
     var appOverrides: [String: Assignment]
+    var appRules: [String: AppRule]?
+    /// Older version 1 backups have no ⌘W exceptions.
+    var passThroughApps: Set<String>?
+    var effectParameters: EffectParameters.Preferences?
+
+    enum BackupError: LocalizedError, Equatable {
+        case unsupported(Int), invalid, tooLarge
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupported(let version):
+                T("Folio supports configuration versions 1–\(currentVersion). This file uses version \(version).",
+                  "Folio 支持版本 1 至 \(currentVersion) 的配置文件，当前文件版本为 \(version)。")
+            case .invalid:
+                T("Choose a complete Folio configuration in JSON format.", "请选择完整的 Folio JSON 配置文件。")
+            case .tooLarge:
+                T("Configuration files must be 4 MB or smaller.", "配置文件不能超过 4 MB。")
+            }
+        }
+    }
+
+    /// Validate the whole snapshot before publishing any individual setting. An
+    /// unsupported version may even use a different encoding for existing keys.
+    static func validated(_ data: Data) throws -> Self {
+        struct Header: Decodable { let version: Int }
+        guard data.count <= sizeLimit else { throw BackupError.tooLarge }
+        let decoder = JSONDecoder()
+        guard let header = try? decoder.decode(Header.self, from: data) else { throw BackupError.invalid }
+        guard (1...currentVersion).contains(header.version) else { throw BackupError.unsupported(header.version) }
+        guard let backup = try? decoder.decode(Self.self, from: data) else { throw BackupError.invalid }
+
+        func validID(_ id: String) -> Bool {
+            !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !id.contains("/") && !id.contains("\0")
+        }
+        let rules = backup.appRules ?? [:]
+        let parameters = backup.effectParameters ?? [:]
+        guard MotionProfile.valid(backup.profiles ?? []), backup.speed.isFinite, backup.minWindowSize.isFinite,
+              Settings.validSpeeds(backup.eventSpeeds),
+              backup.favoriteEffects?.allSatisfy({ validID($0) && $0.utf8.count <= 512 }) != false,
+              !backup.assignments.isEmpty,
+              backup.assignments.values.compactMap(\.effectID).allSatisfy(validID),
+              backup.shuffleExcluded.allSatisfy(validID),
+              backup.excludedApps.allSatisfy(validID),
+              backup.passThroughApps?.allSatisfy(validID) != false,
+              backup.appOverrides.keys.allSatisfy(validID),
+              backup.appOverrides.values.compactMap(\.effectID).allSatisfy(validID),
+              rules.allSatisfy({ validID($0.key) && $0.value.effectIDs.allSatisfy(validID) }),
+              parameters.allSatisfy({ validID($0.key) && $0.value.allSatisfy { validID($0.key) && $0.value.isFinite } })
+        else { throw BackupError.invalid }
+        return backup
+    }
 }
 
 /// All user preferences, persisted locally to UserDefaults. 100% offline.
 final class Settings: ObservableObject {
     static let shared = Settings()
-    private let d = UserDefaults.standard
+    private let d: UserDefaults
 
+    @Published var profiles: [MotionProfile] { didSet { save(profiles, "motionProfiles") } }
     @Published var enabled: Bool { didSet { d.set(enabled, forKey: "enabled") } }
     @Published var language: AppLanguage {
         didSet {
@@ -121,9 +225,50 @@ final class Settings: ObservableObject {
     /// Effects excluded from random shuffle.
     @Published var shuffleExcluded: Set<String> { didSet { save(shuffleExcluded, "shuffleExcluded") } }
     @Published var excludedApps: [String] { didSet { d.set(excludedApps, forKey: "excludedApps") } }
-    @Published var speed: Double { didSet { d.set(speed, forKey: "speed") } }
-    /// Hold ⌘W / ⌘Q / ⌘M and close-button clicks for a few milliseconds to grab the true last frame.
+    @Published var performanceMode: PerformanceMode {
+        didSet { d.set(performanceMode.rawValue, forKey: "performanceMode") }
+    }
+    // Existing installations keep their current rate for every event until
+    // individually edited. Changing the master speed intentionally resets overrides.
+    @Published var speed: Double {
+        didSet {
+            d.set(speed, forKey: "speed")
+            if !eventSpeeds.isEmpty { eventSpeeds = [:] }
+        }
+    }
+    @Published private(set) var eventSpeeds: [WindowEvent: Double] {
+        didSet { save(eventSpeeds, "eventSpeeds") }
+    }
+    @Published var favoriteEffects: Set<String> {
+        didSet { save(favoriteEffects, "favoriteEffects") }
+    }
+    @Published var lightweightEffects: Bool {
+        didSet { d.set(lightweightEffects, forKey: "lightweightEffects") }
+    }
+
+    static func validSpeeds(_ rates: [WindowEvent: Double]?) -> Bool {
+        rates?.values.allSatisfy { $0.isFinite && (0.4...2.5).contains($0) } ?? true
+    }
+    func speed(for event: WindowEvent) -> Double { eventSpeeds[event] ?? speed }
+    func setSpeed(_ value: Double, for event: WindowEvent) {
+        guard value.isFinite else { return }
+        let requested = min(max(value, 0.4), 2.5)
+        guard speed(for: event) != requested else { return }
+        eventSpeeds[event] = requested == speed ? nil : requested
+    }
+    func applyRates(_ base: Double, overrides: [WindowEvent: Double]?) {
+        guard base.isFinite, Self.validSpeeds(overrides) else { return }
+        speed = min(max(base, 0.4), 2.5)
+        if let overrides, !overrides.isEmpty { eventSpeeds = overrides }
+    }
+    @Published var usePresetSpeed: Bool { didSet { d.set(usePresetSpeed, forKey: "usePresetSpeed") } }
+    /// Briefly hold eligible close and quit actions for capture. Always pass ⌘M through.
     @Published var preciseCapture: Bool { didSet { d.set(preciseCapture, forKey: "preciseCapture") } }
+    /// Additional apps that receive plain ⌘W immediately, independent of their effect assignments.
+    @Published var passThroughApps: Set<String> { didSet { save(passThroughApps, "passThroughApps") } }
+    @Published var effectParameters: EffectParameters.Preferences {
+        didSet { save(effectParameters, "effectParameters") }
+    }
     /// Periodically refresh the focused window's snapshot so programmatic closes look right too.
     @Published var refreshFocused: Bool { didSet { d.set(refreshFocused, forKey: "refreshFocused") } }
     @Published var minWindowSize: Double { didSet { d.set(minWindowSize, forKey: "minWindowSize") } }
@@ -134,17 +279,23 @@ final class Settings: ObservableObject {
     @Published var pauseInLowPowerMode: Bool { didSet { d.set(pauseInLowPowerMode, forKey: "pauseInLowPowerMode") } }
     /// Fade out a synthetic drop shadow under closing windows.
     @Published var windowShadow: Bool { didSet { d.set(windowShadow, forKey: "windowShadow") } }
-    /// Global shortcut (⌃⌥⌘E) to toggle effects on/off from any app.
+    /// Global shortcut (⌃⌥⌘F) to toggle effects on/off from any app.
     @Published var globalShortcutEnabled: Bool { didSet { d.set(globalShortcutEnabled, forKey: "globalShortcutEnabled") } }
     /// Show frosted HUD pill when toggling via global shortcut or quick pause.
     @Published var showHUD: Bool { didSet { d.set(showHUD, forKey: "showHUD") } }
-    /// Optional per-app effect overrides (bundle ID -> close/quit/minimize assignment).
-    @Published var appOverrides: [String: Assignment] { didSet { save(appOverrides, "appOverrides") } }
+    /// Keep the old key intact for rollback until the first explicit rule edit or import.
+    @Published var appOverrides: [String: AppRule] {
+        didSet {
+            save(appOverrides, "appRules")
+            save(appOverrides.compactMapValues(\.legacyExit), "appOverrides")
+        }
+    }
     /// Temporary pause end time (nil = not temporarily paused).
     @Published var pausedUntil: Date? = nil
     @Published var playCount: Int { didSet { d.set(playCount, forKey: "playCount") } }
 
-    private init() {
+    init(defaults: UserDefaults = .standard) {
+        d = defaults
         d.register(defaults: [
             "enabled": true,
             "speed": 1.0,
@@ -158,11 +309,22 @@ final class Settings: ObservableObject {
             "globalShortcutEnabled": true,
             "showHUD": true,
         ])
+        let existingProfiles = Settings.load([MotionProfile].self, "motionProfiles", d) ?? []
+        profiles = MotionProfile.valid(existingProfiles) ? existingProfiles : []
         enabled = d.bool(forKey: "enabled")
         language = AppLanguage(rawValue: d.string(forKey: "language") ?? "") ?? .system
         appearance = AppAppearance(rawValue: d.string(forKey: "appearance") ?? "") ?? .system
-        speed = d.double(forKey: "speed")
+        performanceMode = PerformanceMode(rawValue: d.string(forKey: "performanceMode") ?? "") ?? .balanced
+        let baseRate = d.double(forKey: "speed")
+        speed = baseRate.isFinite ? min(max(baseRate, 0.4), 2.5) : 1
+        let rates = Settings.load([WindowEvent: Double].self, "eventSpeeds", d) ?? [:]
+        eventSpeeds = Settings.validSpeeds(rates) ? rates : [:]
+        favoriteEffects = Settings.load(Set<String>.self, "favoriteEffects", d) ?? []
+        lightweightEffects = d.bool(forKey: "lightweightEffects")
+        usePresetSpeed = d.bool(forKey: "usePresetSpeed")
         preciseCapture = d.bool(forKey: "preciseCapture")
+        passThroughApps = Settings.load(Set<String>.self, "passThroughApps", d) ?? []
+        effectParameters = Settings.load(EffectParameters.Preferences.self, "effectParameters", d) ?? [:]
         refreshFocused = d.bool(forKey: "refreshFocused")
         minWindowSize = d.double(forKey: "minWindowSize")
         respectReduceMotion = d.bool(forKey: "respectReduceMotion")
@@ -171,7 +333,8 @@ final class Settings: ObservableObject {
         windowShadow = d.bool(forKey: "windowShadow")
         globalShortcutEnabled = d.bool(forKey: "globalShortcutEnabled")
         showHUD = d.bool(forKey: "showHUD")
-        appOverrides = Settings.load([String: Assignment].self, "appOverrides", d) ?? [:]
+        appOverrides = Settings.load([String: AppRule].self, "appRules", d)
+            ?? Settings.load([String: Assignment].self, "appOverrides", d)?.mapValues(AppRule.legacy) ?? [:]
         excludedApps = d.stringArray(forKey: "excludedApps") ?? []
         playCount = d.integer(forKey: "playCount")
         shuffleExcluded = Settings.load(Set<String>.self, "shuffleExcluded", d) ?? []
@@ -209,9 +372,18 @@ final class Settings: ObservableObject {
                               tint: .green)
     }
 
-    func exportJSON() -> Data? {
+    func exportJSON() -> Data? { try? backupData() }
+
+    /// The updater and the export panel use exactly the same restorable snapshot.
+    func backupData() throws -> Data {
         let backup = SettingsBackup(
+            profiles: profiles,
+            performanceMode: performanceMode,
             speed: speed,
+            eventSpeeds: eventSpeeds,
+            favoriteEffects: favoriteEffects,
+            lightweightEffects: lightweightEffects,
+            usePresetSpeed: usePresetSpeed,
             preciseCapture: preciseCapture,
             refreshFocused: refreshFocused,
             minWindowSize: minWindowSize,
@@ -224,16 +396,26 @@ final class Settings: ObservableObject {
             assignments: assignments,
             shuffleExcluded: shuffleExcluded,
             excludedApps: excludedApps,
-            appOverrides: appOverrides
+            appOverrides: appOverrides.compactMapValues(\.legacyExit),
+            appRules: appOverrides,
+            passThroughApps: passThroughApps,
+            effectParameters: effectParameters
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try? enc.encode(backup)
+        let data = try enc.encode(backup)
+        _ = try SettingsBackup.validated(data)
+        return data
     }
 
     func importJSON(_ data: Data) throws {
-        let b = try JSONDecoder().decode(SettingsBackup.self, from: data)
-        speed = min(max(b.speed, 0.4), 2.5)
+        let b = try SettingsBackup.validated(data)
+        if let profiles = b.profiles { self.profiles = profiles }
+        performanceMode = b.performanceMode ?? .balanced
+        applyRates(b.speed, overrides: b.eventSpeeds)
+        if let favorites = b.favoriteEffects { favoriteEffects = favorites }
+        if let lightweight = b.lightweightEffects { lightweightEffects = lightweight }
+        usePresetSpeed = b.usePresetSpeed ?? false
         preciseCapture = b.preciseCapture
         refreshFocused = b.refreshFocused
         minWindowSize = min(max(b.minWindowSize, 40), 600)
@@ -245,8 +427,11 @@ final class Settings: ObservableObject {
         showHUD = b.showHUD
         assignments = b.assignments
         shuffleExcluded = b.shuffleExcluded
-        excludedApps = b.excludedApps
-        appOverrides = b.appOverrides
+        var seen = Set<String>()
+        excludedApps = b.excludedApps.filter { seen.insert($0).inserted }
+        appOverrides = b.appRules ?? b.appOverrides.mapValues(AppRule.legacy)
+        passThroughApps = b.passThroughApps ?? []
+        effectParameters = b.effectParameters ?? [:]
     }
 
     private func save<V: Encodable>(_ value: V, _ key: String) {

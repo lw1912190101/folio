@@ -6,6 +6,7 @@
 // @duration 0.58
 // @padding 16
 // @events close, quit, minimize
+// @param twist 1 0..2 0.05 Blade rotation|叶片转角
 
 float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float t = u.progress;
@@ -26,7 +27,7 @@ float4 effect(float2 p, constant Exit& u, texture2d<float> tex) {
     float fade = 1.0 - smoothstep(0.74, 1.0, t);
 
     // Subtle 15° mechanical rotation of the 3 opposing hexagonal blade normal pairs.
-    float rotAng = 0.26 * closeE * (u.seed < 0.5 ? 1.0 : -1.0);
+    float rotAng = 0.26 * u.params.x * closeE * (u.seed < 0.5 ? 1.0 : -1.0);
     float2 qr = rot(rotAng) * q;
 
     const float2 n0 = float2(0.0, 1.0);
